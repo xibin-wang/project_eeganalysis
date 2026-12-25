@@ -1,4 +1,4 @@
-# ManyAnalyst ERN Analysis
+# EEGMANYANALYSTS ERN Analysis
 
 Python workflow for the ManyAnalyst Flanker investigation described in [Information_Subsample.docx](Information_Subsample.docx). It validates dataset-specific BIDS metadata, preprocesses each participant independently, performs ICA and response epoching, exports individual ERN measures, and runs a group mixed-effects analysis.
 
@@ -138,7 +138,9 @@ Scientific parameters are primarily defined in `scripts/constants.py`.
 | `ICAParameters` | 1 Hz training high-pass; ICLabel threshold 0.90; rerun suggestion above 50% `other`. |
 | `GroupParameters` | ROI `("FCz",)`, ERN window `(0, 0.1)` s, alpha 0.05. |
 
-ROI names are case-sensitive. Mastoids are excluded from period/candidate screening by default. Average reference also excludes `VOGbelow` and bad channels. No bad-channel interpolation is implemented.
+ROI names are case-sensitive. Mastoids are excluded from period/candidate screening by default. Average reference also excludes `VOGbelow` and bad channels.
+
+The current implementation handles bad channels by exclusion rather than interpolation: their samples remain in the saved data, but the channels are excluded from the reference calculation and ICA fitting. This keeps reconstructed signals out of the analysis and avoids introducing interpolation-related rank dependencies before ICA. It also has a cost: there is no post-ICA reconstruction step to restore a common usable channel set, and ERN calculation fails if a configured ROI channel remains bad. Interpolation is not prohibited by the project requirements; its omission is a current implementation limitation, not evidence that interpolation would be inappropriate. Supporting it would require an explicit policy for eligible scalp channels, interpolation quality, final reference and use of reconstructed ROI signals, with these decisions recorded in the summary.
 
 Preprocessing constructs period/detection configurations from these defaults. Group configuration checks reconstruct the current defaults and compare them with each participant's recorded configuration.
 
@@ -193,7 +195,8 @@ Read BIDS and normalize boundary labels
 -> local artifact detection and classification
 -> optional manual review
 -> ICA fitting and ICLabel evaluation
--> response epochs, ICA application and baseline
+-> response epoch segmentation (including the baseline period), ICA application
+-> baseline correction
 -> individual ERN CSV and analysis reports
 ```
 
@@ -209,16 +212,16 @@ Period QC runs before filtering/reference to preserve zero-dropout patterns and 
 
 Zero detection requires at least 2 s satisfying the absolute tolerance. `zero_tolerance_v` is in volts and multiplied by `1e6` for comparison with uV data. The default detects exact zeros; this is not a general detector for every nonzero flat signal.
 
-PTP screening uses 0.2 s windows every 0.1 s. A channel/window is abnormal if PTP exceeds 200 uV **or** exceeds neighboring-channel mean PTP by three population standard deviations. Each flagged window contributes one step near its center; contiguous support must last 3 s. Zero and PTP intervals are merged per channel.
+PTP screening uses 0.2 s windows advanced in 0.1 s steps. A channel/window is abnormal if PTP exceeds 200 uV **or** exceeds neighboring-channel mean PTP by three population standard deviations. For duration assessment, each flagged 0.2 s window marks only a 0.1 s segment centered within that window. Adjacent marked segments are joined, and a run is retained only if it lasts at least 3 s. This avoids counting the overlapping parts of successive windows more than once. The retained PTP intervals are then merged with zero-value intervals separately for each channel.
 
-Eight nearest available EEG channels are chosen by Euclidean distance. A neighboring abnormality is shared when it overlaps at least 50% of the interval and satisfies zero co-occurrence or absolute waveform correlation of at least 0.8. Both positive and negative correlations qualify.
+For each screened channel, the eight nearest other eligible EEG channels are selected as neighbors using Euclidean distance between their 3D electrode positions in head coordinates; fewer are used if fewer are available. An interval is classified as shared if at least one neighbor is also abnormal for at least 50% of that interval and meets either the zero co-occurrence criterion or an absolute waveform correlation of at least 0.8. Both positive and negative correlations qualify.
 
 | Decision | Current rule |
 | --- | --- |
 | Shared BAD period | Shared interval occupying at least 1% of full recording duration. |
 | REVIEW period | Shorter shared intervals and all independent intervals; independent labels retain channel scope. |
 | Bad channel | More than 30% total abnormal duration, predominantly independent. |
-| Unusable record | More than 30% total abnormal duration, predominantly shared. Save period report, then stop the participant before ICA. |
+| Unusable record | More than 30% total abnormal duration, predominantly shared. Save the period report, then stop processing of the participant's dataset before ICA. |
 
 Fractions use the full recording sample count, not just unannotated time. Local annotations attached solely to already excluded bad channels are removed from the downstream input; detections remain in the period report.
 
@@ -238,11 +241,11 @@ Line noise is detected if any included EEG channel exceeds 8 dB in at least 20% 
 
 Average reference uses valid EEG channels excluding `MASTl`, `MASTr`, `VOGbelow` and marked bad channels. An empty reference set raises an error.
 
-### 7.4 Local candidate and severe detection
+### 7.4 Detecting candidate artifact intervals and identifying severe intervals
 
-After reference, candidate screening uses 1 s windows every 0.1 s. BAD and REVIEW periods are withheld from this detector; boundary-crossing and nonfinite windows are skipped. High-frequency power integrates Welch PSD separately over 30-45 and 55-75 Hz.
+After average re-referencing, this detector scans the remaining eligible EEG channels in 1 s windows advanced in 0.1 s steps. It measures peak-to-peak amplitude and high-frequency power in each channel/window to identify time intervals that may contain artifacts, and flags a subset as severe. Channels already marked bad are excluded. Existing BAD and REVIEW periods are withheld from screening; boundary-crossing windows and windows containing nonfinite samples are skipped. High-frequency power is calculated by integrating Welch PSD separately over 30-45 and 55-75 Hz.
 
-The robust baseline is participant-, channel- and band-specific:
+The reference distribution for high-frequency power is estimated separately for each participant, channel and frequency band from the valid screening windows; this statistical baseline is unrelated to the pre-response baseline used for ERP correction:
 
 ```text
 log_power = 10 * log10(max(power, 1e-20))
@@ -250,16 +253,18 @@ robust_sigma = max(1.4826 * MAD(log_power), 1.0)
 z_power = (log_power - median(log_power)) / robust_sigma
 ```
 
-| Detection | Default rule |
+| Time-window classification | Default rule |
 | --- | --- |
-| Candidate | PTP > 200 uV OR power score > 4 in an eligible channel. |
-| Severe | PTP > 250 uV AND power score > 5 in the same channel/window; at least one such channel. |
+| Candidate artifact window | At least one eligible channel has PTP > 200 uV OR a power score > 4 in either high-frequency band. |
+| Severe artifact window | At least one eligible channel has both PTP > 250 uV AND a power score > 5 in either high-frequency band within the same window. |
 
-Window-center support must persist for 0.20 s. Accepted intervals expand toward their contributing windows and merge without extra positive gaps by default. Boundaries describe window support rather than exact sample-level artifact transitions.
+These are classifications of time windows, not decisions to reject entire channels. Persistent windows are converted into candidate/severe time intervals for the repetition, response-protection and annotation steps below.
+
+For persistence testing, each flagged window marks a 0.1 s segment around its center. Adjacent marked segments must form a run of at least 0.20 s before the detection is accepted. Accepted runs are then expanded to cover their contributing 1 s analysis windows and merged when overlapping or touching (`merge_gap=0`). Thus, the reported interval boundaries reflect the screening windows, not an exact estimate of the artifact's sample-level onset and offset.
 
 ### 7.5 Repetition and response protection
 
-Waveforms are demeaned per channel. Short intervals retain their samples; intervals longer than 2 s are resampled to 200 points. Only intervals in the same short/long category and within the duration-ratio limit are compared.
+To determine whether candidate artifact intervals contain recurring waveform patterns, the detector extracts a temporary multichannel waveform from each interval and subtracts each channel's temporal mean. For intervals lasting at most 2 s, this comparison copy retains the original samples. For intervals longer than 2 s, each channel's waveform is resampled to 200 points, giving long intervals a common representation for waveform-shape comparison and limiting its computational cost. This resampling affects only the temporary comparison data: it does not resample the saved EEG or change annotation timing. Short intervals are compared only with short intervals, and long intervals only with long intervals; the longer interval must be no more than 1.5 times the duration of the shorter one.
 
 Similarity combines spatial amplitude-distribution agreement with signed temporal correlation over up to eight strong shared channels. Shifts are limited to 0.08 s and overlap must cover 80% of the longer waveform. Similarity at least 0.90 counts as a match. Three matches include self, so two other matching candidates meet the default repetition criterion.
 
@@ -281,7 +286,14 @@ New labels are appended directly to the Raw copy, preserving timing for nonzero 
 | `semi_auto=False` | No review GUI or ICA-rerun question. BAD remains excluded; REVIEW and its data remain retained, explicitly marked as not manually reviewed. |
 | `semi_auto=True` | Blocking artifact browser. Resolve REVIEW to KEEP/global BAD, or mark the affected channel bad. Pending REVIEW/channel-scoped BAD decisions reopen the browser. |
 
-A newly bad channel's local BAD/REVIEW annotations are removed. Channel-specific BAD on an otherwise retained channel is not silently accepted as global exclusion. Removing a bad-channel decision made before reference requires restarting preprocessing. Adding bad channels in the initial manual review causes reference to be recalculated before ICA.
+Marking a channel bad means adding its name to `raw.info["bads"]`, which excludes that entire channel from ICA fitting and from calculation of the reference. It does not mean adding a BAD time-interval annotation.
+
+During manual review:
+
+- BAD/REVIEW annotations whose channel scope contains only channels now marked bad are removed from the working annotations. Those channels are already excluded as a whole; their local interval labels no longer need to block processing or request further review. This does not remove global annotations or annotations that also affect retained channels. Earlier detections remain available in the QC reports.
+- If a channel-specific BAD interval remains on a channel that is still retained, the browser reopens. The user must explicitly decide whether to exclude the whole channel, exclude that time interval across all channels with a global BAD annotation, or keep it. The script does not automatically turn a local channel problem into rejection of that time interval across every channel.
+- A channel marked bad before the initial reference calculation cannot simply be changed back to good during this review; doing so requires restarting preprocessing with a revised channel decision.
+- If the user marks additional channels bad during the initial review, the reference is recalculated from the remaining good channels before ICA is fitted. The same check and re-referencing step apply when manual review is repeated before an ICA rerun.
 
 `artifact_results_reviewed.tsv` is generated in both modes. In automatic mode `manual_review_performed=False`; its filename alone does not imply human approval.
 
@@ -293,7 +305,9 @@ ICLabel uses training samples remaining after BAD segments are omitted and conca
 
 Above 50% `other`, manual mode offers review/rerun; automatic mode keeps the current solution without prompting. The final ICA file is saved after exclusion decisions. Initial and repeated ICA review both use `review_for_ica()`: unresolved annotations are checked, new bad channels trigger re-reference, and reviewed QC tables are refreshed. Invalid y/n input repeats the question rather than unnecessarily rerunning ICA.
 
-Epochs span -0.5 to +0.5 s, retain metadata, and reject BAD annotations. ICA is applied before baseline correction from epoch start through 0 s. No additional amplitude-based epoch rejection threshold is configured.
+ICA fitting and response epoch segmentation are separate operations. The ICA model is fitted first on the continuous training copy described above. `make_epochs()` then segments the analysis data, before ICA correction, into response-locked epochs from -0.5 to +0.5 s, where 0 s is the response. The pre-response part of each epoch is retained for later baseline correction. Epochs overlapping BAD annotations are rejected, and retained epochs preserve their trial metadata.
+
+Next, `ica.apply(epochs)` removes the selected ICA components from the retained epochs. Baseline correction is performed afterward: for each epoch and channel, the mean voltage from epoch start through 0 s (default -0.5 to 0 s, including 0 s) is subtracted from every sample in that epoch. The ICA correction is applied to the whole epoch, not just to the baseline period. Final epochs are then saved and used for ERN calculation. No additional amplitude-based epoch rejection threshold is configured.
 
 `make_epochs()` matches response metadata to BIDS events by unique `Trial`, verifies ACC, and preserves exact numeric Congruency codes in saved epochs and individual ERN summaries, using the same matcher as group analysis. Condition rows cover all response levels present in the source BIDS events, including levels with no retained epochs. Existing summaries are checked against BIDS-matched epoch metadata before skipping a participant.
 
@@ -314,7 +328,7 @@ Missing response types produce `n/a` amplitudes/differences with zero counts, no
 
 Before processing, `participant_log()` uses the shared `load_completed_epochs()` helper to check `<ID>_analysis_state.json`, preprocessing settings, final epochs and BIDS response metadata. Group input loading uses the same helper; `read_analysis_state()` supplies the basic completion-state check. The text summary is a human-readable report and is not parsed for new runs. Legacy text summaries are not supported: without a valid new state JSON, individual analysis runs again.
 
-Skipping requires:
+Skipping a new individual preprocessing run and reusing that participant's previously completed outputs requires all of the following:
 
 - matching participant, completed status and no recorded error;
 - valid configuration and positive final epoch count;
@@ -330,9 +344,9 @@ Input comparison tracks participant EEG-directory TSV/JSON files and dataset-lev
 
 `participants.tsv` PSWQ/Sex values are read afresh for group statistics and do not invalidate EEG preprocessing. Comparisons refer to the pinned active dataset, not a source directory that is no longer being read. The signature format has changed; results carrying older stat-only records need one new preprocessing run. Inputs are checked again before marking a new individual run completed; edits during processing leave a failed state requiring a rerun.
 
-State is written as `running` before analysis, and replaced with `completed` only after outputs and the text report are written. Ordinary failures record the stage and error; a hard interruption leaves `running`. JSON writes use a temporary file and replacement. Full traceback and stage timing remain in their own files.
+The participant state JSON is written with `status="running"` before analysis and changed to `completed` only after the required outputs and text report have been written. Exceptions handled by the script record the failed stage and error. If the process is forcibly terminated, the computer loses power, or another interruption prevents the cleanup code from executing, the last saved status may remain `running` even though no processing is active. Such a record is treated as incomplete on the next launch, and the participant is processed again when selected. JSON writes use a temporary file and replacement. Full traceback and stage timing remain in their own files when the reporting code has had an opportunity to write them.
 
-The compact text summary directly reports channel removal, bad-channel exclusions, interpolation (not performed), FCz restoration, ICA component removal, artifact review status/BAD duration, epoch counts and retained incorrect/correct counts for each condition and overall. It includes key preprocessing/ERN settings, software versions and relative output paths. Full configuration, per-stage snapshots, QC tables, ICLabel probabilities and ERN amplitudes are not embedded; ERN amplitudes remain in the separate per-participant CSV.
+The compact text summary directly reports channel removal, bad-channel exclusions, FCz restoration, ICA component removal, artifact review status/BAD duration, epoch counts and retained incorrect/correct counts for each condition and overall. It explicitly reports zero interpolated channels because the current workflow excludes bad channels rather than reconstructing them, as explained in Section 4; the report must not imply that excluded channels were repaired. It includes key preprocessing/ERN settings, software versions and relative output paths. Full configuration, per-stage snapshots, QC tables, ICLabel probabilities and ERN amplitudes are not embedded; ERN amplitudes remain in the separate per-participant CSV.
 
 Batch failures do not cancel other participants in either mode. Current-session failures are excluded from group analysis. There is no indefinite automatic retry within one batch.
 
@@ -363,7 +377,7 @@ Configuration and input checks are saved. Events, state, summary and ERN CSV rec
 
 Individual CSV values are used directly when participant, ROI, window, source condition codes, trial counts and amplitude validity checks pass. No duplicate ERN table is embedded in or compared with the text summary. Counts are checked against retained BIDS-matched trials. The manifest records `model_source=personal_ern_csv`.
 
-A missing, malformed or ROI/window/condition-incompatible CSV triggers recalculation for that participant only from compatible epochs: `model_source=epochs_recomputed` plus the cache reason. This fallback writes group outputs; it does not repair the individual CSV required for submission.
+A missing, malformed or ROI/window/condition-incompatible individual ERN CSV triggers recalculation of that participant's condition-level amplitudes from compatible saved epochs. The manifest records `model_source=epochs_recomputed` and the reason the CSV could not be reused. These recalculated values are included in the group-level amplitude tables and statistics, but the fallback neither creates nor overwrites `results/<ID>/<ID>_ern_summary.csv`. Consequently, group analysis can succeed while the separate individual CSV required for submission is still missing or invalid. Rerun the individual workflow to regenerate that deliverable.
 
 Epochs open with `preload=False`. ROI samples are processed one participant at a time. Only condition/ACC mean waveforms survive the iteration: no all-participant trial-waveform concatenation is retained. The model uses a small participant-condition scalar table. Trial amplitudes are appended to TSV per participant, not assembled globally in memory.
 
@@ -382,7 +396,9 @@ Cells without errors, correct responses, finite PSWQ, sex or a usable difference
 
 Only observed BIDS levels become model categories. The lowest observed congruency is the reference; 0 and 1 must both be available to interpret the 100%-minus-0% hypothesis. With F/M labels, F is normally the sex reference: inspect effect names and signs.
 
-Warnings, convergence and finite fixed-effect estimates/SEs are checked. Failures are caught and written to `group_fit_checks.tsv`; warnings remain recorded even if a converged model is exported. Consult the final `fit_status`. Older model/figure files are not automatically deleted when a later attempt fails.
+Warnings, convergence and finite fixed-effect estimates/SEs are checked. Failures are caught and written to `group_fit_checks.tsv`; warnings remain recorded even if a converged model is exported. Consult the final `fit_status`.
+
+Group outputs use fixed filenames rather than a new directory for every attempt. When a later model fit succeeds, it overwrites `LMM_model.pickle` and `LMM_results.tsv`; a successful plotting stage overwrites `ROI_ERP_comparison.png`. Input, diagnostic and other output tables are also overwritten when their respective writing steps execute. Files are not automatically deleted merely because a later stage fails or is not reached, so an older model or figure can remain on disk. A successful stage replaces its corresponding files; it does not purge unrelated leftovers. Check the stage statuses and registered outputs in `group_analysis_state.json` rather than inferring success from a file's presence.
 
 ERP plots are scheduled by the group entry point separately from model fitting, independent of significance, and saved and closed without a GUI. A plotting failure is reported without preventing the model attempt. `roi_based_analysis()` accepts participant metadata, condition amplitudes, the output directory and group settings; it does not take waveforms or a time axis. Descriptive curves use eligible EEG data; model cells undergo additional pairing/covariate filtering, so their sample sizes can differ. Correct/error curves can also have different contributing participant counts, displayed in labels.
 
@@ -390,11 +406,23 @@ Exports include fixed-effect estimates, SEs, z statistics, p values and confiden
 
 ### 10.4 Pooled Delta ERN and PSWQ correlation
 
-`PSWQ_correlation.tsv` reports unadjusted Pearson r, two-sided p, participant N, confidence interval (`1 - alpha`), status and the aggregation definition. It uses exactly one observation per participant. Correct and incorrect condition means are weighted separately by their retained trial counts, then pooled error minus pooled correct is calculated. The four condition differences are not averaged equally and are not treated as independent participants.
+`PSWQ_correlation.tsv` reports unadjusted Pearson r, two-sided p, participant N, confidence interval (`1 - alpha`), status and the aggregation definition. It uses exactly one observation per participant. To obtain that participant's overall Delta ERN, all retained incorrect trials are pooled across congruency conditions, all retained correct trials are pooled separately, and the two pooled means are subtracted. Equivalently, for condition `c`:
 
-`PSWQ_correlation_input.tsv` records pooled amplitudes/counts, PSWQ, inclusion and exclusion reasons. Missing Sex does not exclude a participant from this unadjusted correlation. Participants without both response types or finite PSWQ are excluded. At least three usable participants and variation in both variables are required; otherwise the summary records `insufficient_data`. Correlation and LMM can therefore use different samples.
+```text
+pooled_error   = sum(n_error[c]   * mean_ern[c]) / sum(n_error[c])
+pooled_correct = sum(n_correct[c] * mean_crn[c]) / sum(n_correct[c])
+overall_delta_ern = pooled_error - pooled_correct
+```
 
-Each group attempt starts `group_analysis_state.json` as `running` and ends as `completed`, `partial`, `failed` or `no_inputs`. Model, correlation and plot statuses are separate. The `outputs` list identifies files generated/accepted in this attempt; older files may remain on disk and must not be treated as current if absent from this list. Even an empty group attempt refreshes state and diagnostic outputs. A hard interruption leaves `running`.
+A condition therefore contributes to the error mean in proportion to its number of error trials, and to the correct mean in proportion to its number of correct trials. These two sets of weights can differ. The code does not calculate `(delta_0 + delta_0.33 + delta_0.66 + delta_1) / 4`, which would give each condition equal weight regardless of trial count. The four condition rows are also not treated as four independent participants in the correlation.
+
+`PSWQ_correlation_input.tsv` records pooled amplitudes/counts, PSWQ, inclusion and exclusion reasons. Missing Sex information does not exclude a participant from this unadjusted correlation. Participants without both response types or finite PSWQ are excluded. At least three usable participants and variation in both variables are required; otherwise the summary records `insufficient_data`. Correlation and LMM can therefore use different samples.
+
+At the start of each group attempt, `group_analysis_state.json` is overwritten with `status="running"` and an empty `outputs` list. On normal completion or a handled failure, it is updated to `completed`, `partial`, `failed` or `no_inputs`, with separate model, correlation and plotting statuses.
+
+The `outputs` list contains the filenames that the group entry point has registered for this attempt; it is not an inventory of everything in the output directory. For example, if the model fails before export, an older `LMM_results.tsv` may still exist but will not be registered as a current model result. If the next fit succeeds, that file is overwritten and registered for the new attempt. Use the corresponding stage status as well: an output can be a current diagnostic table describing failure rather than a successful analysis result. Some diagnostics written before a failure may not be registered in the list, so inspect `group_fit_checks.tsv` when investigating errors.
+
+An attempt with no usable inputs still refreshes the state and diagnostic outputs. If the process is killed or otherwise stops before the final state-writing code can execute, the last saved status may remain `running` even though the process has stopped. That status indicates an unfinalized attempt, not verified usable results; rerun group analysis before treating its outputs as current.
 
 ## 11. Output reference
 
