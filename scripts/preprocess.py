@@ -2,9 +2,9 @@
 
 Tasks:
 - Load EEG while preserving boundary event labels.
-- Detect bad channels on input-reference data and restore the missing FCz reference.
-- Apply initial average reference, boundary-aware resampling and bandpass/conditional notch.
-- Detect periods again using the filtered, retained EEG channels.
+- Restore FCz, then apply initial average reference and boundary-aware resampling/filtering.
+- Detect bad channels on the filtered data and update the reference after new bad-channel decisions.
+- Detect periods using only retained EEG channels and rebuilt neighbors.
 
 Inputs: Participant ID, FilterParameters, active data root and path_result.
 
@@ -390,25 +390,11 @@ def main(
     path_data: Path,
     path_result: Path | str,
 ) -> mne.io.BaseRaw:
-    """Run channel QC, reference, boundary-aware resampling/filtering, then period QC."""
+    """Filter first, detect bad channels, update reference if needed, then detect periods."""
     raw = read_data(file_path=path_data, p_id=p_id)
     cfg_period = PeriodQCConfig()
     output = Path(path_result) / p_id
     output.mkdir(parents=True, exist_ok=True)
-
-    raw, channel_report = detect_bad_channels(raw, cfg_period)
-    channel_report.to_csv(
-        output / "bad_channel_results.tsv", sep="\t", index=False, na_rep="n/a"
-    )
-    # Excluded channels and their scoped annotations must not affect period QC.
-    irrelevant = [
-        i for i,
-        scope in enumerate(raw.annotations.ch_names) if scope and set(scope).issubset(raw.info["bads"]) and raw.annotations.description[i].casefold().startswith((
-            "bad",
-            "review"
-        ))
-    ]
-    raw.annotations.delete(irrelevant)
 
     raw_restored = restore_fcz(raw)
     with timed_stage("Initial average reference"):
@@ -416,7 +402,28 @@ def main(
     raw_resamp = resample_data(raw_ref, sfreq=(cfg_filter.lowpass_freq + 10) * 2)
     raw_filtered = power_filter(raw_resamp, cfg_filter)
 
-    raw_detected, report_period = detect_period_artifacts(raw_filtered, cfg_period)
+    previous_bads = set(raw_filtered.info["bads"])
+    raw_qc, channel_report = detect_bad_channels(raw_filtered, cfg_period)
+    channel_report.to_csv(
+        output / "bad_channel_results.tsv", sep="\t", index=False, na_rep="n/a"
+    )
+    # Excluded channels and their scoped annotations must not affect period QC.
+    irrelevant = [
+        i for i,
+        scope in enumerate(raw_qc.annotations.ch_names) if scope and set(scope).issubset(raw_qc.info["bads"]) and raw_qc.annotations.description[i].casefold().startswith((
+            "bad",
+            "review"
+        ))
+    ]
+    raw_qc.annotations.delete(irrelevant)
+
+    if set(raw_qc.info["bads"]) != previous_bads:
+        with timed_stage("Average reference after automatic bad-channel QC"):
+            raw_qc = ref_data(raw_qc, mast_exclude=True, ref_channel="average")
+    else:
+        print("No new bad channels; retaining the initial average reference for period QC.")
+
+    raw_detected, report_period = detect_period_artifacts(raw_qc, cfg_period)
     report_period.to_csv(
         output / "bad_period_results.tsv", sep="\t", index=False, na_rep="n/a"
     )
@@ -424,7 +431,7 @@ def main(
         raise ValueError(f"{p_id}: record failed period QC; see {output}")
 
 
-    print("Continuous preprocessing complete: channel QC, FCz, initial reference, resampling, filters and retained-channel period QC; candidate detection follows.")
+    print("Continuous preprocessing complete: FCz, initial reference, resampling, filters, bad-channel QC, reference update when needed and retained-channel period QC; candidate detection follows.")
 
     return raw_detected
 

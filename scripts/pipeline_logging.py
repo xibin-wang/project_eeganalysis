@@ -237,7 +237,7 @@ def _write_summary(
     final_raw = initial
     for stage in (
         "Restore FCz", "Boundary-aware resampling", "Bandpass and optional notch",
-        "Period QC on retained channels", "Preprocessing", "Artifact preparation", "ICA fitting",
+        "Bad-channel QC", "Period QC on retained channels", "Preprocessing", "Artifact preparation", "ICA fitting",
     ):
         snapshot = snapshots.get(stage)
         candidates = snapshot if isinstance(snapshot, list) else [snapshot]
@@ -268,7 +268,7 @@ def _write_summary(
         ),
         "",
         "PREPROCESSING SETTINGS",
-        "Preprocessing order: input-reference channel QC -> FCz restoration -> initial average reference -> boundary-aware resampling -> bandpass/optional notch -> retained-channel period QC.",
+        "Preprocessing order: FCz restoration -> initial average reference -> boundary-aware resampling -> bandpass/optional notch -> bad-channel QC -> reference update if new bad channels -> retained-channel period QC.",
         f"QC thresholds: shared BAD period >= {cfg['period_qc']['bad_period_min_sec']:g} s; bad channel requires total abnormal coverage > {cfg['period_qc']['bad_channel_fraction']:.0%} and shared abnormal proportion < {cfg['period_qc']['shared_duration_threshold']:.0%}.",
         f"Resampling target: {2 * (cfg['filters']['lowpass_freq'] + 10):g} Hz (= 2 * (lowpass + 10)); FFT on separate boundary segments.",
         f"Bandpass (Hz): {cfg['filters']['highpass_freq']} to {cfg['filters']['lowpass_freq']}",
@@ -314,7 +314,7 @@ def _write_summary(
         excluded = ica["excluded_components"]
         lines.extend([
             f"Method: {ica['method']}; fitted components: {ica['n_components']}",
-            f"Removed components: {len(excluded)}; indices: {excluded}"
+            f"Components selected for subtraction: {len(excluded)}; indices: {excluded}"
         ])
     else:
         lines.append("ICA results unavailable for this run.")
@@ -340,7 +340,7 @@ def _write_summary(
         "A condition with no incorrect or correct trials has an unavailable Delta ERN.",
         "",
         "OUTPUTS (relative to this summary)",
-        "Channel QC: bad_channel_results.tsv",
+        "Channel QC (filtered data): bad_channel_results.tsv",
         "Period QC (retained channels, before automatic-level promotion): bad_period_results.tsv",
         "Artifact classification: artifact_results_automatic.tsv; artifact_summary_automatic.json",
         "Final artifact review/pass-through decisions: artifact_results_reviewed.tsv; artifact_summary_reviewed.json",

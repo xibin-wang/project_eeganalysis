@@ -962,6 +962,8 @@ def main(
             except Exception as exc:
                 state.update(plot_status="failed", plot_error=str(exc))
                 print(f"ERP plotting failed: {exc}; continuing with model analysis.")
+        else:
+            print("Group step 4 skipped: no ROI ERP waveforms available.")
         print("Group step 5: random-intercept LMM (REML).")
         model, model_cells = roi_based_analysis(
             participant_info,

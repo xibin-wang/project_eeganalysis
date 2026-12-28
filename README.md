@@ -195,12 +195,13 @@ Processing order:
 
 ```text
 Read BIDS and preserve boundary event labels
--> bad-channel QC on input-reference data; exclude marked channels from later calculations
 -> restore FCz
--> initial average reference excluding bad channels and named mastoid/EOG channels
+-> initial average reference excluding already known bad channels and named mastoid/EOG channels
 -> resample boundary-separated continuous segments (currently 250 -> 180 Hz)
 -> band-pass -> line-noise screening -> conditional notch
--> rebuild retained-channel neighbors and run period QC on the filtered data
+-> bad-channel QC on the filtered data; exclude marked channels from later calculations
+-> recalculate average reference if new bad channels were marked
+-> rebuild retained-channel neighbors and run period QC
 -> apply automatic level to period labels -> candidate detection and classification
 -> optional manual review; re-reference if new bad channels are marked
 -> save pre-ICA EEG -> training-copy high-pass -> ICA fit -> ICLabel evaluation
@@ -218,7 +219,13 @@ EEG is loaded through `read_raw_bids()`. BIDS preparation assigns boundary event
 
 EEGLAB boundary duration describes data already removed, not an interval to remove from the retained recording. Besides defining resampling and filter segment edges, boundary events are checked after epoch construction: epochs containing a boundary onset are explicitly rejected, including a boundary exactly on the first or last epoch sample. The drop reason is `boundary`. Genuine BAD intervals still trigger normal annotation rejection. Filtering each continuous segment separately avoids mixing samples across a discontinuity. Segment endpoints can still have padding-related filtering effects, particularly for segments short relative to the filter length.
 
-Bad-channel QC and period QC run as two separate passes on different data states. The first pass uses the loaded EEG on its input reference, before FCz restoration, resampling or filtering. It detects channel abnormalities, calculates total coverage/shared fractions and marks predominantly independent channels exceeding `PeriodQCConfig.bad_channel_fraction`; it adds no period annotations. Scoped BAD/REVIEW annotations belonging solely to excluded channels are removed. FCz restoration, initial average reference, boundary-aware resampling and filtering then run. The second pass uses that processed data, selects retained EEG channels again, rebuilds their neighbors and reruns interval/shared-abnormality calculations. Excluded channels do not contribute to second-pass local PTP thresholds, correlations, zero co-occurrence or global period decisions. FCz participates in this second pass after re-referencing. Existing channel-specific BAD intervals are masked only for their affected retained channels. Marked bad channels remain stored for later interpolation. Because reference, filtering, sampling rate and eligible neighbors differ between passes, a retained channel's second-pass coverage can differ from its first-pass coverage.
+Bad-channel QC and period QC run as two separate passes after filtering. FCz restoration, initial average reference, boundary-aware resampling and bandpass/conditional notch happen first. The initial reference excludes only channels already marked bad in the input, plus the named mastoid/EOG channels; newly detected bad channels are not known yet.
+
+The first QC pass uses this filtered data to detect channel abnormalities, calculate total coverage/shared fractions and mark predominantly independent channels exceeding `PeriodQCConfig.bad_channel_fraction`. It adds no period annotations. Scoped BAD/REVIEW annotations belonging solely to excluded channels are removed. If new bad channels were marked, average reference is recalculated using the remaining eligible channels before period QC; otherwise the initial reference is retained. The data are not filtered or resampled again at this point.
+
+The second QC pass selects retained EEG channels again, rebuilds their neighbors and reruns the interval/shared-abnormality calculations. Excluded channels do not contribute to second-pass local PTP thresholds, correlations, zero co-occurrence or global period decisions. FCz participates in both passes after re-referencing, rather than being screened as a newly added zero-valued reference. Existing channel-specific BAD intervals are masked only for their affected retained channels. Marked bad channels remain stored for later interpolation. Both QC passes now use filtered data at the same sampling rate; differences between their reports reflect changed eligible channels/neighbors and, when needed, the reference update.
+
+`PeriodQCConfig.qc_input_stage` records this pipeline order in run configuration; it is provenance metadata, not a processing-order option. Existing shared configuration checks reject results from the earlier input-reference QC order, so individual processing must be rerun before those results can be reused or included in group analysis.
 
 ### 7.2 Zero and sustained PTP periods
 
@@ -245,7 +252,7 @@ Fractions use the full recording sample count, not just unannotated time. `bad_c
 
 FCz is restored as a zero-valued original reference channel before re-reference, at `[0, 0.0388, 0.0922]` m in head coordinates. Existing FCz is not added twice; adding it requires a suitable montage.
 
-Initial average reference is applied immediately after FCz restoration, using valid EEG channels excluding `MASTl`, `MASTr`, `VOGbelow` and marked bad channels. An empty reference set raises an error.
+Initial average reference is applied immediately after FCz restoration, using valid EEG channels excluding `MASTl`, `MASTr`, `VOGbelow` and any bad channels already known from input. After filtering, automatic bad-channel QC may mark additional channels; if so, reference is recalculated without those channels before period QC. An empty reference set raises an error.
 
 `resample_data()` then resamples each boundary-separated continuous segment independently with MNE's native FFT method and concatenates the results. The target is `2 * (FilterParameters.lowpass_freq + 10)` Hz, currently 180 Hz. It retains all source samples as inputs rather than excluding boundary durations. Original annotation labels, scopes and extras are preserved; their times and interval endpoints are adjusted for cumulative segment-length rounding. Synthetic BAD/EDGE joins from concatenation are replaced by the original annotations. The input Raw is unchanged. Segment count, old/new sampling rates and total duration-rounding shift are logged. A direct call may select `method="polyphase"`; segments whose rounded sample count is unchanged fall back to FFT with a message. The main workflow uses FFT. Detection bands must still lie below the new Nyquist frequency when changing the low-pass/resampling target.
 
@@ -259,7 +266,7 @@ ratio_db = 10 * log10((line_peak + tiny) / (background_median + tiny))
 
 Line noise is detected if any included EEG channel exceeds 8 dB in at least 20% of valid windows. BAD/REVIEW periods, genuine EDGE annotations and nonfinite windows are excluded; boundary point events do not exclude screening windows. Invalid sample lengths, unresolved frequency bands or no usable windows raise errors. Detection triggers a 50 Hz `spectrum_fit` notch, also respecting skip annotations.
 
-The continuous data are already average-referenced before resampling and these filters; filtering is followed by retained-channel period QC.
+The continuous data are already average-referenced before resampling and these filters; filtering is followed by bad-channel QC, a reference update when new bad channels are marked, and retained-channel period QC.
 
 ### 7.4 Detecting candidate artifact intervals and identifying severe intervals
 
@@ -396,9 +403,9 @@ Batch failures do not cancel other participants in either mode. Current-session 
 | `<ID>_analysis_summary.txt` | Compact standalone preprocessing report, channel/ICA decisions and retained trial counts by condition. |
 | `<ID>_analysis_state.json` | Machine status, error/stage, configuration, source EEG sizes/timestamps, metadata content fingerprints, software versions and final epoch information. |
 
-Elapsed durations use `time.perf_counter()`; wall-clock labels use `time` in UTC. Nested durations overlap and must not be summed as independent elapsed time. Context-isolated logs support threaded participants. Each run overwrites its previous log/timings/summary/state rather than maintaining versioned history. Reports use snapshots from the current attempt; an epoch-count table is included only after the epoch/ERN stage succeeds.
+Elapsed durations use `time.perf_counter()`; wall-clock labels use `time` in UTC. Context-isolated logs support threaded participants. Each run overwrites its previous log/timings/summary/state rather than maintaining versioned history. Reports use snapshots from the current attempt; an epoch-count table is included only after the epoch/ERN stage succeeds.
 
-Stage rows in `*_step_timings.tsv` are recorded in **start order**. Parent stages therefore precede their nested stages, even though a parent ends later. The log shows START/END boundaries, while the TSV preserves the same start sequence. `Initial average reference`, `Average reference after manual bad-channel changes` and `Final average reference` distinguish the three contexts. Band-pass filtering, line-noise detection and an actual notch operation have separate stage labels. Epoch correction similarly distinguishes ICA application, successful interpolation, final reference, enabled baseline correction and saving; skipped interpolation/baseline/notch operations are stated explicitly. The ICA-fitting parent includes construction/high-pass filtering of its training copy and the numerical fit/restarts. Nested timings overlap and should not be added together as independent work.
+Stage rows in `*_step_timings.tsv` are recorded in **start order**. Parent stages therefore precede their nested stages, even though a parent ends later. The log shows START/END boundaries, while the TSV preserves the same start sequence. `Initial average reference`, `Average reference after automatic bad-channel QC`, `Average reference after manual bad-channel changes` and `Final average reference` distinguish the reference contexts. Band-pass filtering, line-noise detection and an actual notch operation have separate stage labels. Epoch correction similarly distinguishes ICA application, successful interpolation, final reference, enabled baseline correction and saving; skipped interpolation/baseline/notch operations are stated explicitly. The ICA-fitting parent includes construction/high-pass filtering of its training copy and the numerical fit/restarts. Nested timings overlap and should not be added together as independent work.
 
 Project `print()` calls are timestamped. MNE's own logging and warnings keep their library formatting and are not globally redirected into participant logs.
 
@@ -488,7 +495,7 @@ An attempt with no usable inputs still refreshes the state and diagnostic output
 | Location | Files and purpose |
 | --- | --- |
 | `<reports>/inspect/` | `bids_correction_summary.tsv`: repairs, eligibility, errors; `bids_preparation_state.json`: completed preparation and pinned dataset. |
-| `<reports>/<ID>/` | `bad_channel_results.tsv`: first-pass abnormal duration/coverage and automatic bad-channel decisions. |
+| `<reports>/<ID>/` | `bad_channel_results.tsv`: first-pass abnormal duration/coverage and automatic bad-channel decisions on the filtered data. |
 | `<reports>/<ID>/` | `bad_period_results.tsv`: filtered-data period QC after excluding bad channels and rebuilding neighbors, before automatic-level promotion. |
 | `<reports>/<ID>/` | `artifact_results_automatic.tsv`, `artifact_summary_automatic.json`: candidate classifications/totals; JSON also records effective level and promoted period-label counts. |
 | `<reports>/<ID>/` | `artifact_results_reviewed.tsv`, `artifact_summary_reviewed.json`: initial review/pass-through decisions, mode and pending counts. |
@@ -533,7 +540,7 @@ Outputs are overwritten for the current attempt, not versioned by run. Downstrea
 | `main.py` | BIDS eligibility, menu, serial/threaded orchestration, exception isolation and group entry checks. |
 | `constants.py` | Paths, modes and scientific dataclasses. |
 | `bids_correction.py` | Conditional copy/swap, event repair/validation and eligibility report. |
-| `preprocess.py` | BIDS import, input-reference channel QC, FCz, initial reference, boundary-aware resampling/filtering and retained-channel period QC. |
+| `preprocess.py` | BIDS import, FCz, initial reference, boundary-aware resampling/filtering, bad-channel QC, reference update and retained-channel period QC. |
 | `ica_preparation.py` | Period/candidate classification, repetition, ERP protection, review and QC exports. |
 | `ica.py` | ICA/ICLabel, individual workflow, epochs and ERN. |
 | `analysis_validation.py` | Shared channel-name matching, parameter/epoch/ERN validation, paths, input fingerprints and atomic state writing. |

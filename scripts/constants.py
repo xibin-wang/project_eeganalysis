@@ -15,7 +15,7 @@ Usage: Import and instantiate the relevant dataclasses; no analysis is executed.
 from __future__ import annotations
 
 from pathlib import Path
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 @dataclass(frozen=True)
 class ModeConfiguration:
@@ -44,6 +44,9 @@ class FilterParameters:
 
 @dataclass
 class PeriodQCConfig:
+    # Pipeline provenance, not a configurable processing-order switch.
+    qc_input_stage: str = field(default="filtered_after_initial_reference_and_resampling", init=False)
+
     # Flat-zero detection
     zero_tolerance_v: float = 0.0
     zero_min_sec: float = 2.0
