@@ -32,7 +32,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict
 from pathlib import Path
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from typing import Any, Literal, ParamSpec, TextIO, TypeVar
 
 P = ParamSpec("P")
@@ -64,9 +64,28 @@ def print(
         state["log"].flush()
 
 
+def log_interpolation(channels: Sequence[str]) -> None:
+    """Record successfully interpolated channels before their bad flags are forgotten."""
+    names = list(channels)
+    state = _state.get()
+
+    if state is not None:
+        state["interpolated_channels"] = names
+
+    print(f"Interpolated channels: {len(names)}; {', '.join(names) or 'none'}")
+
+
+def log_ica_attempt(attempt: int, limit: int, reason: str) -> None:
+    """Record each initial fit/refit or numerical restart in the participant report."""
+    state = _state.get()
+    if state is not None:
+        state["ica_attempts"] = attempt
+    print(f"ICA fitting attempt {attempt}/{limit}: {reason}")
+
+
 @contextmanager
 def timed_stage(name: str) -> Iterator[None]:
-    """Measure a processing stage and record its duration and failure status."""
+    """Record stages in start order, updating duration/status when each stage ends."""
     state = _state.get()
 
     if state is None:
@@ -76,6 +95,12 @@ def timed_stage(name: str) -> Iterator[None]:
     started = time.time()
     clock = time.perf_counter()
     status = "ok"
+    timing = dict(
+        stage=name,
+        started_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(started)),
+        ended_utc="", duration_sec=0.0, status="running",
+    )
+    state["timings"].append(timing)
     print(f"START {name}")
 
     try:
@@ -86,13 +111,11 @@ def timed_stage(name: str) -> Iterator[None]:
         raise
     finally:
         elapsed = time.perf_counter() - clock
-        state["timings"].append(dict(
-            stage=name,
-            started_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(started)),
+        timing.update(
             ended_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             duration_sec=elapsed,
-            status=status
-        ))
+            status=status,
+        )
         print(f"END {name}: {elapsed:.3f} s ({status})")
 
 
@@ -211,10 +234,16 @@ def _write_summary(
     pid, cfg = record["participant_id"], record["config"]
     initial = snapshots.get("Read BIDS", {})
     fitting = snapshots.get("ICA fitting", [])
-    final_raw = next(
-        (item for item in fitting if "duration_sec" in item),
-        snapshots.get( "Artifact preparation", snapshots.get("Preprocessing", initial) )
-    )
+    final_raw = initial
+    for stage in (
+        "Restore FCz", "Boundary-aware resampling", "Bandpass and optional notch",
+        "Period QC on retained channels", "Preprocessing", "Artifact preparation", "ICA fitting",
+    ):
+        snapshot = snapshots.get(stage)
+        candidates = snapshot if isinstance(snapshot, list) else [snapshot]
+        for item in candidates:
+            if isinstance(item, dict) and "duration_sec" in item:
+                final_raw = item
     evaluated = snapshots.get("ICLabel evaluation", fitting)
     ica = next((item for item in evaluated if "n_components" in item), None)
     epochs = record["epochs"]
@@ -239,10 +268,19 @@ def _write_summary(
         ),
         "",
         "PREPROCESSING SETTINGS",
+        "Preprocessing order: input-reference channel QC -> FCz restoration -> initial average reference -> boundary-aware resampling -> bandpass/optional notch -> retained-channel period QC.",
+        f"QC thresholds: shared BAD period >= {cfg['period_qc']['bad_period_min_sec']:g} s; bad channel requires total abnormal coverage > {cfg['period_qc']['bad_channel_fraction']:.0%} and shared abnormal proportion < {cfg['period_qc']['shared_duration_threshold']:.0%}.",
+        f"Resampling target: {2 * (cfg['filters']['lowpass_freq'] + 10):g} Hz (= 2 * (lowpass + 10)); FFT on separate boundary segments.",
         f"Bandpass (Hz): {cfg['filters']['highpass_freq']} to {cfg['filters']['lowpass_freq']}",
         f"Line noise: {cfg['filters']['line_freq']} Hz; detected: {snapshots.get('Line-noise detection', 'not evaluated')}",
-        "Reference: average EEG, excluding MASTl, MASTr, VOGbelow and marked bad channels.",
+        "Reference before ICA: average EEG, excluding MASTl, MASTr, VOGbelow and marked bad channels.",
+        "Final epoch reference: average EEG after ICA and optional interpolation, before optional baseline correction; excludes MASTl, MASTr, VOGbelow and remaining bad channels (applied only if the epoch stage reaches this step).",
         f"ICA training highpass (Hz): {cfg['ica']['highpass_train'] if cfg['ica']['if_transfer'] else cfg['filters']['highpass_freq']}",
+        f"ICA settings: seed={cfg['ica']['ica_seed']}; requested components={cfg['ica']['component_number']}; maximum iterations={cfg['ica']['max_iterations']}",
+        f"ICA attempts: {record['ica_attempts']}/{cfg['ica']['max_attempts']} (initial fit, numerical restarts and requested refits)",
+        f"Automatic artifact rejection level: {cfg['artifact_detection']['artifact_rejection_level']}; {'ignored in semi-automatic mode' if cfg['mode']['semi_auto'] else 'applied'}",
+        "Automatic interval rejection: repetitive candidates stay REVIEW at every level; level 1 rejects nonrepetitive severe regardless of response overlap; level 2 also rejects period REVIEWs globally; level 3 also rejects all unique candidates.",
+        "Candidate screening skips existing BAD and REVIEW intervals at all levels; level 0/1 period REVIEWs still enter ICA/epochs, while level 2/3 first promote them to global BAD.",
         f"ICLabel rejection: non-brain/non-other class with confidence >= {cfg['ica']['label_threshold']}",
         f"Manual artifact review completed: {'Artifact review or automatic pass-through' in snapshots and cfg['mode']['semi_auto']}"
     ]
@@ -260,11 +298,13 @@ def _write_summary(
         restored = sorted(set(final_raw["channels"]) - set(initial.get("channels", [])))
         bad_seconds = final_raw["bad_duration_sec"]
         lines.extend([
+            f"Continuous data at latest completed stage: {final_raw['duration_sec']:.3f} s; {final_raw['sfreq_hz']:g} Hz; {final_raw['n_channels']} channels",
             f"Removed channels: {len(removed)}; {', '.join(removed) or 'none'}",
-            "Interpolated channels: 0 (not performed)",
-            f"Marked bad channels: {len(bads)}; {', '.join(bads) or 'none'} (excluded from ICA/reference)",
+            f"Interpolated channels: {len(record['interpolated_channels'])}; {', '.join(record['interpolated_channels']) or 'none'}",
+            f"Channels marked bad before ICA: {len(bads)}; {', '.join(bads) or 'none'} (excluded from ICA/reference)",
             f"Added reference channels: {', '.join(restored) or 'none'}",
             f"BAD annotation duration: {bad_seconds:.3f} s ({100 * bad_seconds / final_raw['duration_sec']:.2f}%)",
+            "Boundary events: continuous resampling and filtering split at their onsets; epochs containing a boundary are rejected.",
             f"Pending REVIEW intervals: {final_raw['pending_review_intervals']}"
         ])
 
@@ -281,8 +321,10 @@ def _write_summary(
 
     lines.extend(["", "EPOCHS AND ERN"])
 
+    roi_names = ", ".join(cfg['ern']['roi_channels'])
     if epochs:
         counts = pd.read_csv(path.parent / f"{pid}_ern_summary.csv")
+        roi_names = str(counts["roi"].iloc[0])
         lines.extend([
             f"Epoch window (s): {epochs['epoch_tmin_s']} to {epochs['epoch_tmax_s']}; baseline (s): {epochs['baseline_s']}",
             f"Candidate epochs: {epochs['n_candidates']}; retained: {epochs['n_epochs']}; dropped: {epochs['n_dropped']}",
@@ -293,11 +335,16 @@ def _write_summary(
         lines.append("Final epochs/ERN unavailable for this run.")
 
     lines.extend([
-        f"ERN ROI: {', '.join(cfg['ern']['roi_channels'])}; measurement window (s): {cfg['ern']['win_analysis_s']}",
+        f"ERN ROI: {roi_names}; measurement window (s): {cfg['ern']['win_analysis_s']}",
         "Delta ERN: incorrect minus correct, in microvolts; overall pools retained trials.",
         "A condition with no incorrect or correct trials has an unavailable Delta ERN.",
         "",
         "OUTPUTS (relative to this summary)",
+        "Channel QC: bad_channel_results.tsv",
+        "Period QC (retained channels, before automatic-level promotion): bad_period_results.tsv",
+        "Artifact classification: artifact_results_automatic.tsv; artifact_summary_automatic.json",
+        "Final artifact review/pass-through decisions: artifact_results_reviewed.tsv; artifact_summary_reviewed.json",
+        f"ICLabel categories, confidence and exclusions: {pid}_iclabel.tsv",
         f"ERN values: {pid}_ern_summary.csv",
         f"State/configuration: {pid}_analysis_state.json",
         f"Log: {pid}_analysis.log; stage timings: {pid}_step_timings.tsv",
@@ -336,7 +383,10 @@ def participant_log(func: Callable[P, R]) -> Callable[P, R | Literal["skipped"]]
             period_qc=asdict(PeriodQCConfig()),
             artifact_detection=asdict(ICAPrep()),
             ica=asdict(values["ica_config"]),
-            epochs=asdict(values["epoch_config"]) if values["epoch_config"] is not None else None,
+            epochs=(
+                dict(asdict(values["epoch_config"]), final_reference="average_after_ica_and_interpolation")
+                if values["epoch_config"] is not None else None
+            ),
             ern=asdict(GroupParameters())
         )
         configs = json.loads(json.dumps(configs))
@@ -391,6 +441,8 @@ def participant_log(func: Callable[P, R]) -> Callable[P, R | Literal["skipped"]]
             started_utc=time.strftime( "%Y-%m-%dT%H:%M:%SZ", time.gmtime(started) ),
             config=configs,
             epochs={},
+            interpolated_channels=[],
+            ica_attempts=0,
             input_files=input_signature( values["folder_data"], pid ),
             eeg_folder=str(paths["epochs"].parent.resolve()),
             software=dict(
@@ -448,7 +500,9 @@ def participant_log(func: Callable[P, R]) -> Callable[P, R | Literal["skipped"]]
                         ),
                         ended_utc=time.strftime( "%Y-%m-%dT%H:%M:%SZ", time.gmtime() ),
                         duration_sec=elapsed,
-                        epochs=state["snapshots"].get( "Epoch creation and ERN", {} )
+                        epochs=state["snapshots"].get( "Epoch creation and ERN", {} ),
+                        ica_attempts=state.get("ica_attempts", 0),
+                        interpolated_channels=state.get("interpolated_channels", [])
                     )
                     _write_summary(summary_path, record, state["snapshots"])
                     write_run_state(state_path, record)

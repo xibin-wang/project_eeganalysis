@@ -25,9 +25,9 @@ import pandas as pd
 from pipeline_logging import print
 from analysis_validation import read_analysis_state, participant_paths
 from bids_correction import main as bids_correction, prepared_data
-from group_analysis import main as group_analysis
+from group_analysis import main as group_analysis, group_output_dir
 from ica import analysis_individual
-from constants import PathConstants, ModeConfiguration, FilterParameters, ICAPrep, ICAParameters, GroupParameters
+from constants import PathConstants, ModeConfiguration, FilterParameters, ICAParameters, GroupParameters
 from typing import Any
 
 
@@ -65,7 +65,7 @@ def main() -> dict[str, Any]:
     ):
         raise ValueError("max_workers must be a positive integer.")
 
-    filters, ica_config, epoch_config, group_config = FilterParameters(), ICAParameters(), ICAPrep(), GroupParameters()
+    filters, ica_config, group_config = FilterParameters(), ICAParameters(), GroupParameters()
     all_participants = pd.read_csv(folder_data / "participants.tsv", sep="\t")
 
     if (
@@ -137,89 +137,93 @@ def main() -> dict[str, Any]:
 
     save_batch()
 
-    while participant_ids:
-        choice = input("1. Single participant\n2. All participants\n3. Group analysis\n4. Force rerun one participant\n").strip()
-        if choice == "3":
-            break
-        if choice not in ("1", "2", "4"):
-            print("Please enter 1, 2, 3 or 4.")
-            continue
-        selected = participant_ids if choice == "2" else [select_participant(participant_ids)]
-        force = choice == "4" or mode.force_reprocess
-        if choice == "2" and not mode.semi_auto:
-            with ThreadPoolExecutor(max_workers=mode.max_workers) as executor:
-                futures = {
-                    executor.submit(
-                        analysis_individual,
-                        filters,
-                        ica_config,
-                        pid,
-                        folder_data,
-                        path_result,
-                        epoch_config=epoch_config,
-                        force=force
-                    ): pid
-                    for pid in selected
-                }
-                for future in as_completed(futures):
-                    pid = futures[future]
-                    try:
-                        record(pid, outcome=future.result())
-                    except Exception as exc:
-                        record(pid, error=exc)
-        else:
-            for pid in selected:
-                try:
-                    record(
-                        pid,
-                        outcome=analysis_individual(
+    while True:
+        while participant_ids:
+            choice = input("1. Single participant\n2. All participants\n3. Group analysis\n4. Force rerun one participant\n").strip()
+            if choice == "3":
+                break
+            if choice not in ("1", "2", "4"):
+                print("Please enter 1, 2, 3 or 4.")
+                continue
+            selected = participant_ids if choice == "2" else [select_participant(participant_ids)]
+            force = choice == "4" or mode.force_reprocess
+            if choice == "2" and not mode.semi_auto:
+                with ThreadPoolExecutor(max_workers=mode.max_workers) as executor:
+                    futures = {
+                        executor.submit(
+                            analysis_individual,
                             filters,
                             ica_config,
                             pid,
                             folder_data,
                             path_result,
-                            epoch_config=epoch_config,
+                            epoch_config=ica_config,
                             force=force
+                        ): pid
+                        for pid in selected
+                    }
+                    for future in as_completed(futures):
+                        pid = futures[future]
+                        try:
+                            record(pid, outcome=future.result())
+                        except Exception as exc:
+                            record(pid, error=exc)
+            else:
+                for pid in selected:
+                    try:
+                        record(
+                            pid,
+                            outcome=analysis_individual(
+                                filters,
+                                ica_config,
+                                pid,
+                                folder_data,
+                                path_result,
+                                epoch_config=ica_config,
+                                force=force
+                            )
                         )
-                    )
-                except Exception as exc:
-                    record(pid, error=exc)
+                    except Exception as exc:
+                        record(pid, error=exc)
 
-    if not participant_ids:
-        print("No BIDS-eligible participants; group attempt will record no inputs.")
+        if not participant_ids:
+            print("No BIDS-eligible participants; group attempt will record no inputs.")
 
-    checks, group_ids = [], []
+        checks, group_ids = [], []
 
-    for pid in participant_ids:
-        entry = dict(
-            participant_id=pid,
-            included=False,
-            ern_csv_available=False,
-            reason=""
+        for pid in participant_ids:
+            entry = dict(
+                participant_id=pid,
+                included=False,
+                ern_csv_available=False,
+                reason=""
+            )
+            try:
+                files = participant_paths(folder_data, path_result, pid)
+                entry["ern_csv_available"] = files["ern"].is_file() and files["ern"].stat().st_size > 0
+                read_analysis_state(files["state"], pid)
+                if pid in failures:
+                    raise ValueError("Individual processing failed in this session.")
+                group_ids.append(pid)
+                entry["included"] = True
+            except Exception as exc:
+                entry["reason"] = str(exc)
+            checks.append(entry)
+
+        pd.DataFrame(
+            checks,
+            columns=["participant_id", "included", "ern_csv_available", "reason"]
+        ).to_csv(group_output_dir(path_result) / "group_entry_checks.tsv", sep="\t", index=False)
+
+        outcome = group_analysis(
+            participant_info.loc[participant_info.participant_id.isin(group_ids)].copy(),
+            group_config,
+            folder_data,
+            path_result
         )
-        try:
-            files = participant_paths(folder_data, path_result, pid)
-            entry["ern_csv_available"] = files["ern"].is_file() and files["ern"].stat().st_size > 0
-            read_analysis_state(files["state"], pid)
-            if pid in failures:
-                raise ValueError("Individual processing failed in this session.")
-            group_ids.append(pid)
-            entry["included"] = True
-        except Exception as exc:
-            entry["reason"] = str(exc)
-        checks.append(entry)
-
-    pd.DataFrame(
-        checks,
-        columns=["participant_id", "included", "ern_csv_available", "reason"]
-    ).to_csv(path_result / "group_entry_checks.tsv", sep="\t", index=False)
-
-    return group_analysis(
-        participant_info.loc[participant_info.participant_id.isin(group_ids)].copy(),
-        group_config,
-        folder_data,
-        path_result
-    )
+        if outcome["status"] == "cancelled":
+            continue
+        return outcome
 
 
 if __name__ == "__main__":

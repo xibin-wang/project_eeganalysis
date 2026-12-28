@@ -22,10 +22,86 @@ import numpy as np
 import pandas as pd
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
-from constants import GroupParameters
+from constants import GroupParameters, ICAParameters
 
 if TYPE_CHECKING:
     import mne
+
+
+
+def resolve_channel_names(
+    requested: Sequence[str],
+    available: Sequence[str],
+) -> list[str]:
+    """Match configured channels ignoring case/outer whitespace, returning actual names.
+
+    Preserve requested order and select each channel once. Ambiguous case-only
+    matches require an exact name rather than silently selecting a channel.
+    """
+    if not requested:
+        raise ValueError("At least one channel must be requested.")
+    resolved = []
+    for channel in requested:
+        name = channel.strip()
+        matches = [actual for actual in available if actual.strip().casefold() == name.casefold()]
+        if not matches:
+            raise ValueError(f"Requested channel {channel!r} is missing from the EEG data.")
+        if len(matches) > 1 and name not in matches:
+            raise ValueError(f"Ambiguous channel {channel!r}; use an exact name from {matches}.")
+        actual = name if name in matches else matches[0]
+        if actual not in resolved:
+            resolved.append(actual)
+    return resolved
+
+
+def validate_ica_parameters(config: ICAParameters) -> None:
+    """Reject invalid ICA and epoch settings before starting participant processing."""
+    if (
+        isinstance(config.ica_seed, bool)
+        or not isinstance(config.ica_seed, int)
+        or not 0 <= config.ica_seed < 2**32
+    ):
+        raise ValueError("ica_seed must be an integer in [0, 2**32).")
+
+    if config.component_number is not None and (
+        isinstance(config.component_number, bool)
+        or not isinstance(config.component_number, int)
+        or config.component_number < 2
+    ):
+        raise ValueError("component_number must be None or an integer of at least 2.")
+
+    if (
+        isinstance(config.max_iterations, bool)
+        or not isinstance(config.max_iterations, int)
+        or config.max_iterations < 1
+    ):
+        raise ValueError("max_iterations must be a positive integer.")
+
+    if (
+        isinstance(config.max_attempts, bool)
+        or not isinstance(config.max_attempts, int)
+        or config.max_attempts < 1
+    ):
+        raise ValueError("max_attempts must be a positive integer.")
+
+    window = np.asarray(config.epoch_window, dtype=float)
+    if window.shape != (2,) or not np.isfinite(window).all() or window[0] >= window[1]:
+        raise ValueError("epoch_window must contain two finite, increasing times in seconds.")
+
+    if config.baseline_correction is not None:
+        if len(config.baseline_correction) != 2:
+            raise ValueError("baseline_correction must be None or a pair of times.")
+        baseline = np.asarray([
+            window[i] if value is None else value
+            for i, value in enumerate(config.baseline_correction)
+        ], dtype=float)
+        if (
+            not np.isfinite(baseline).all()
+            or baseline[0] > baseline[1]
+            or baseline[0] < window[0]
+            or baseline[1] > window[1]
+        ):
+            raise ValueError("baseline_correction must be ordered and lie within epoch_window.")
 
 
 def write_run_state(
@@ -181,14 +257,20 @@ def load_completed_epochs(
 
     epochs = mne.read_epochs(paths["epochs"], preload=False, verbose="ERROR")
     stored = saved["epochs"]
+    loaded_baseline = epochs.baseline
+    saved_baseline = stored["baseline_s"]
+    baseline_matches = (
+        loaded_baseline is None and saved_baseline is None
+    ) or (
+        loaded_baseline is not None
+        and saved_baseline is not None
+        and np.allclose(loaded_baseline, saved_baseline)
+    )
 
     if (
         len(epochs) != stored["n_epochs"]
         or not np.isclose(epochs.info["sfreq"], stored["sfreq_hz"])
-        or not np.allclose(
-            np.asarray(epochs.baseline, dtype=float),
-            np.asarray(stored["baseline_s"], dtype=float)
-        )
+        or not baseline_matches
     ):
         raise ValueError("Epoch count, sampling rate or baseline differs from the saved state.")
 
@@ -336,7 +418,10 @@ def validate_ern_summary(
 
     if group_config is not None:
         if (
-            not table["roi"].astype(str).map(lambda value: sorted(value.split(",")) == sorted(group_config.roi_channels)).all()
+            not table["roi"].astype(str).map(
+                lambda value: {name.strip().casefold() for name in value.split(",")}
+                == {name.strip().casefold() for name in group_config.roi_channels}
+            ).all()
             or not np.allclose(
                 pd.to_numeric(table["tmin_s"], errors="raise"),
                 group_config.win_analysis_s[0],

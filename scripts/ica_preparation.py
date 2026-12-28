@@ -15,7 +15,7 @@ Usage: Period QC is called by preprocess.py; main() is called by ica.py.
 
 from __future__ import annotations
 
-from pipeline_logging import print, timed_step
+from pipeline_logging import print, timed_step, timed_stage
 from collections import Counter
 from pathlib import Path
 from collections.abc import Iterable, Mapping, Sequence
@@ -44,14 +44,23 @@ class Waveform(TypedDict):
 # ============================================================
 
 
+def _effective_artifact_rejection_level(cfg: ICAPrep) -> int:
+    """Validate the automatic level; manual review always starts from level 0."""
+    level = 0 if ModeConfiguration().semi_auto else cfg.artifact_rejection_level
+    if isinstance(level, bool) or not isinstance(level, int) or level not in (0, 1, 2, 3):
+        raise ValueError("artifact_rejection_level must be 0, 1, 2 or 3 in automatic mode.")
+    return level
+
+
 def get_eeg_picks(
     raw: mne.io.BaseRaw,
     cfg: ICAPrep | PeriodQCConfig,
 ) -> NDArray[np.int_]:
     """Select EEG channels allowed by the artifact-screening configuration."""
-    picks = mne.pick_types(raw.info, eeg=True)
+    picks = mne.pick_types(raw.info, eeg=True, exclude="bads")
+    excluded = {name.strip().casefold() for name in cfg.exclude_channels}
     return np.array(
-        [ p for p in picks if raw.ch_names[p] not in cfg.exclude_channels ],
+        [p for p in picks if raw.ch_names[p].casefold() not in excluded],
         dtype=int
     )
 
@@ -145,7 +154,7 @@ def get_excluded_start_ranges(
     win: int,
     include_periods: bool = False,
 ) -> list[Interval]:
-    """Find window-start ranges crossing boundaries or excluded artifact periods."""
+    """Find window-start ranges crossing EDGE annotations or excluded artifact periods."""
 
     fs = raw.info["sfreq"]
     ranges = []
@@ -153,21 +162,24 @@ def get_excluded_start_ranges(
     for ann in raw.annotations:
         desc = str(ann["description"]).strip().lower()
 
-        is_boundary = "boundary" in desc or "edge" in desc
+        # Boundary events do not exclude artifact-screening windows.
+        if "boundary" in desc:
+            continue
+        is_edge = desc.startswith("edge")
         is_period = (
             include_periods
             and desc.startswith(("bad", "review"))
         )
 
-        if not (is_boundary or is_period):
+        if not (is_edge or is_period):
             continue
 
         duration = float(ann["duration"])
         if duration < 0:
             continue
 
-        # Zero-duration boundaries still block crossing windows.
-        if duration == 0 and not is_boundary:
+        # Retain the normal handling of genuine MNE EDGE annotations.
+        if duration == 0 and not is_edge:
             continue
 
         period_start = (
@@ -184,13 +196,30 @@ def get_excluded_start_ranges(
 # 2. BAD CHANNEL DETECTION
 # ============================================================
 
-@timed_step("Period and bad-channel QC")
-def detect_period_artifacts(
+def _scan_channel_periods(
         raw: mne.io.BaseRaw,
         cfg: PeriodQCConfig
-) -> tuple[mne.io.BaseRaw, pd.DataFrame]:
-    """Return a Raw copy with QC annotations and a period-level report."""
-    raw = raw.copy()
+) -> pd.DataFrame:
+    """Detect per-channel abnormal intervals using only currently eligible EEG channels."""
+    if not (
+        0 < cfg.bad_channel_fraction <= 1
+        and 0 <= cfg.correlation_threshold <= 1
+        and 0 < cfg.neighbor_overlap_threshold <= 1
+        and 0 < cfg.shared_duration_threshold <= 1
+    ):
+        raise ValueError("Period QC fractions must be in (0, 1]; correlation_threshold in [0, 1].")
+
+    for name in ("bad_period_min_sec", "zero_min_sec", "ptp_threshold_uv", "ptp_min_sec", "ptp_step_sec", "ptp_window_sec"):
+        if not getattr(cfg, name) > 0:
+            raise ValueError(f"{name} must be positive.")
+
+    if not cfg.zero_tolerance_v >= 0 or not cfg.merge_gap_sec >= 0:
+        raise ValueError("zero_tolerance_v and merge_gap_sec must be nonnegative.")
+    if not isinstance(cfg.n_neighbors, int) or cfg.n_neighbors < 1:
+        raise ValueError("n_neighbors must be a positive integer.")
+    if cfg.ptp_step_sec > cfg.ptp_window_sec:
+        raise ValueError("ptp_step_sec must not exceed ptp_window_sec.")
+
     fs = raw.info["sfreq"]
 
     win = max(2, round(cfg.ptp_window_sec * fs))
@@ -210,38 +239,18 @@ def detect_period_artifacts(
 
     n_channels, n_samples = data.shape
 
-    boundary_ranges = get_excluded_start_ranges(
+    edge_ranges = get_excluded_start_ranges(
         raw, win, include_periods=False
     )
     sample_positions = np.arange(n_samples)
-    boundary_mask = np.zeros(n_samples, dtype=bool)
+    edge_mask = np.zeros(n_samples, dtype=bool)
 
-    for left, right in boundary_ranges:
-        # Recover the actual boundary interval, without window padding.
-        boundary_mask |= (
+    for left, right in edge_ranges:
+        # Recover the actual EDGE interval, without window padding.
+        edge_mask |= (
                 (sample_positions >= left + win)
                 & (sample_positions < right)
         )
-
-    if not (
-            0 < cfg.bad_period_fraction <= 1
-            and 0 < cfg.bad_channel_fraction <= 1
-            and 0 <= cfg.correlation_threshold <= 1
-            and 0 < cfg.neighbor_overlap_threshold <= 1
-    ):
-        raise ValueError("Invalid classification or correlation thresholds.")
-
-    if (
-        cfg.zero_tolerance_v < 0
-        or cfg.zero_min_sec <= 0
-        or cfg.ptp_threshold_uv <= 0
-        or cfg.ptp_min_sec <= 0
-        or cfg.ptp_step_sec <= 0
-        or cfg.ptp_window_sec <= 0
-        or cfg.merge_gap_sec < 0
-        or cfg.n_neighbors < 1
-    ):
-        raise ValueError("Invalid detection parameters.")
 
     names = [raw.ch_names[p] for p in picks]
     # Select neighboring EEG channels by 3D distance in head space.
@@ -299,9 +308,6 @@ def detect_period_artifacts(
         for i in range(n_channels)
     ]
 
-    if step > win:
-        raise ValueError("ptp_step_sec must not exceed ptp_window_sec.")
-
     zero = np.zeros(data.shape, dtype=bool)
     abnormal = np.zeros(data.shape, dtype=bool)
     channel_intervals = []
@@ -309,7 +315,7 @@ def detect_period_artifacts(
     # Detect zero periods and sustained extreme PTP.
     for i, x in enumerate(data):
         zero_intervals = mask_to_intervals(
-            (np.abs(x) <= cfg.zero_tolerance_v * 1e6) & ~boundary_mask,
+            (np.abs(x) <= cfg.zero_tolerance_v * 1e6) & ~edge_mask,
             fs,
             min_duration=cfg.zero_min_sec,
         )
@@ -320,7 +326,7 @@ def detect_period_artifacts(
         for a in range(0, n_samples - win + 1, step):
             if any(
                     left < a < right
-                    for left, right in boundary_ranges
+                    for left, right in edge_ranges
             ):
                 continue
 
@@ -373,7 +379,6 @@ def detect_period_artifacts(
         abnormal[i] = intervals_to_mask(intervals, n_samples, fs)
 
     records = []
-    unusable = []
 
     # Assess neighboring channels and classify abnormal periods.
     for i, name in enumerate(names):
@@ -428,75 +433,80 @@ def detect_period_artifacts(
             if shared
         )
         shared_fraction = shared_samples / affected_samples
-        mostly_shared = (
-            shared_fraction >= cfg.shared_duration_threshold
-        )
-
-        # Assess channel usability when total abnormal duration exceeds 30%.
-        if fraction > cfg.bad_channel_fraction:
-            if mostly_shared:
-                unusable.append(name)
-            elif name not in raw.info["bads"]:
-                raw.info["bads"].append(name)
-
-        # Classify each interval independently by its own duration.
         for start, end, shared in periods:
             a, b = round(start * fs), round(end * fs)
-            period_fraction = (b - a) / n_samples
-
-            prefix = (
-                "BAD"
-                if shared and period_fraction >= cfg.bad_period_fraction
-                else "REVIEW"
-            )
-            label = f"{prefix}_period"
-
-            if not shared:
-                label += f"_independent_{name}"
-
-            raw.annotations.append(
-                onset=raw.first_time + start,
-                duration=end - start,
-                description=label,
-                ch_names=[[] if shared else [name]],
-            )
             records.append({
                 "channel": name,
                 "start": start,
                 "duration": end - start,
                 "shared": shared,
-                "period_fraction": period_fraction,
+                "period_fraction": (b - a) / n_samples,
                 "affected_fraction": fraction,
                 "shared_fraction": shared_fraction,
-                "data_unusable": (
-                    fraction > cfg.bad_channel_fraction
-                    and mostly_shared
-                ),
-                "label": label,
             })
 
-    report = pd.DataFrame(
-        records,
-        columns=[
-            "channel",
-            "start",
-            "duration",
-            "shared",
-            "period_fraction",
-            "affected_fraction",
-            "shared_fraction",
-            "data_unusable",
-            "label",
-        ],
+    return pd.DataFrame(records, columns=[
+        "channel", "start", "duration", "shared", "period_fraction",
+        "affected_fraction", "shared_fraction",
+    ])
+
+
+@timed_step("Bad-channel QC")
+def detect_bad_channels(
+    raw: mne.io.BaseRaw,
+    cfg: PeriodQCConfig,
+) -> tuple[mne.io.BaseRaw, pd.DataFrame]:
+    """Mark predominantly independent abnormal channels without adding period annotations."""
+    raw = raw.copy()
+    periods = _scan_channel_periods(raw, cfg)
+    report = periods.groupby("channel", sort=False).agg(
+        abnormal_duration_sec=("duration", "sum"),
+        affected_fraction=("affected_fraction", "first"),
+        shared_fraction=("shared_fraction", "first"),
+        interval_count=("duration", "size"),
+    ).reset_index()
+    report["marked_bad"] = (
+        report.affected_fraction.gt(cfg.bad_channel_fraction)
+        & report.shared_fraction.lt(cfg.shared_duration_threshold)
     )
+    newly_bad = report.loc[report.marked_bad, "channel"].tolist()
+    for name in newly_bad:
+        if name not in raw.info["bads"]:
+            raw.info["bads"].append(name)
+    print(f"Bad-channel QC: marked {len(newly_bad)} channels: {newly_bad}")
+    return raw, report
 
-    if unusable:
-        print(
-            f"Data marked unusable pending manual review: {unusable}. "
-            "Total abnormal duration exceeds 30% and is predominantly shared."
+
+@timed_step("Period QC on retained channels")
+def detect_period_artifacts(
+    raw: mne.io.BaseRaw,
+    cfg: PeriodQCConfig,
+) -> tuple[mne.io.BaseRaw, pd.DataFrame]:
+    """Rebuild neighbors and classify periods after excluding all marked bad channels."""
+    raw = raw.copy()
+    report = _scan_channel_periods(raw, cfg)
+    report["data_unusable"] = (
+        report.affected_fraction.gt(cfg.bad_channel_fraction)
+        & report.shared_fraction.ge(cfg.shared_duration_threshold)
+    )
+    report["label"] = [
+        ("BAD" if row.shared and row.duration >= cfg.bad_period_min_sec else "REVIEW")
+        + "_period" + ("" if row.shared else f"_independent_{row.channel}")
+        for row in report.itertuples(index=False)
+    ]
+    for row in report.itertuples(index=False):
+        raw.annotations.append(
+            onset=raw.first_time + row.start,
+            duration=row.duration,
+            description=row.label,
+            ch_names=[[] if row.shared else [row.channel]],
         )
-        # The caller saves the QC report and blocks this record.
-
+    if report.data_unusable.any():
+        names = report.loc[report.data_unusable, "channel"].unique().tolist()
+        print(
+            f"Data marked unusable pending manual review: {names}. "
+            f"Abnormal duration exceeds {cfg.bad_channel_fraction:.0%} and is predominantly shared."
+        )
     return raw, report
 
 # ============================================================
@@ -522,6 +532,34 @@ def detect_artifacts(
     Returns:
         all_intervals, severe_intervals
     """
+    for name in (
+        "window_sec", "step_sec", "candidate_amp_uv", "candidate_power_z",
+        "severe_amp_uv", "severe_power_z", "min_duration", "long_candidate_sec",
+    ):
+        if not getattr(cfg, name) > 0:
+            raise ValueError(f"{name} must be positive.")
+
+    for name, minimum in (
+        ("min_severe_channels", 1), ("min_repetitions", 1),
+        ("max_similarity_channels", 1), ("waveform_points", 2),
+    ):
+        value = getattr(cfg, name)
+        if not isinstance(value, int) or value < minimum:
+            raise ValueError(f"{name} must be an integer of at least {minimum}.")
+
+    if not (0 < cfg.similarity_threshold <= 1 and 0 < cfg.min_overlap_fraction <= 1):
+        raise ValueError("similarity_threshold and min_overlap_fraction must be in (0, 1].")
+    if not cfg.max_duration_ratio >= 1:
+        raise ValueError("max_duration_ratio must be at least 1.")
+    if not cfg.merge_gap >= 0 or not cfg.max_time_shift_sec >= 0:
+        raise ValueError("merge_gap and max_time_shift_sec must be nonnegative.")
+    if cfg.step_sec > cfg.window_sec:
+        raise ValueError("step_sec must not exceed window_sec.")
+    if not cfg.response_window[0] < cfg.response_window[1]:
+        raise ValueError("response_window must contain increasing start/end times.")
+    if not cfg.high_freq_band:
+        raise ValueError("high_freq_band must contain at least one frequency band.")
+
     fs = raw.info["sfreq"]
     picks = np.array(
         [
@@ -546,7 +584,7 @@ def detect_artifacts(
 
     n_ch, n_samples = data.shape
 
-    # Exclude all BAD and REVIEW periods across all selected channels.
+    # Exclude existing BAD and REVIEW periods from candidate screening.
     excluded = np.zeros(n_samples, dtype=bool)
 
     for ann in raw.annotations:
@@ -580,7 +618,7 @@ def detect_artifacts(
     powers = []
     amplitudes = []
 
-    # Detect annotation discontinuities / boundaries
+    # Detect excluded artifact/EDGE intervals
     excluded_start_ranges = get_excluded_start_ranges(raw, win, include_periods=True)
 
     # --------------------------------------------------------
@@ -1120,6 +1158,8 @@ def classify_all_artifacts(
         Classification results for all candidate intervals.
     """
 
+    level = _effective_artifact_rejection_level(cfg)
+
     response_times = (
         get_response_times(raw)
         if cfg.protect_erp
@@ -1153,28 +1193,21 @@ def classify_all_artifacts(
         is_repetitive = bool(repetitive[i])
         repetition_count = int(counts[i])
 
-        if is_severe:
-            if is_repetitive:
-                if ern_related:
-                    label = "REVIEW_severe_repetitive_ERN"
-                else:
-                    label = "REVIEW_severe_repetitive"
-            elif ern_related:
-                label = "REVIEW_severe_ERN"
-            else:
-                label = "BAD_severe"
-        elif is_repetitive:
+        # Repetition protection takes priority over severity at every level.
+        if is_repetitive:
+            label = "REVIEW_severe_repetitive" if is_severe else "REVIEW_repetitive"
             if ern_related:
-                label = "REVIEW_repetitive_ERN"
-            else:
-                label = "REVIEW_repetitive"
+                label += "_ERN"
+        elif is_severe:
+            label = "BAD_severe" if level >= 1 or not ern_related else "REVIEW_severe_ERN"
+        elif level >= 3:
+            label = "BAD_unique"
+        elif ern_related:
+            label = "REVIEW_unique_ERN"
+        elif cfg.auto_reject_unique:
+            label = "BAD_unique"
         else:
-            if ern_related:
-                label = "REVIEW_unique_ERN"
-            elif cfg.auto_reject_unique:
-                label = "BAD_unique"
-            else:
-                label = "REVIEW_unique"
+            label = "REVIEW_unique"
 
         records.append({
             "start": float(start),
@@ -1184,6 +1217,7 @@ def classify_all_artifacts(
             "repetitive": is_repetitive,
             "repetition_count": repetition_count,
             "ern_related": bool(ern_related),
+            "artifact_rejection_level": level,
             "label": label,
         })
 
@@ -1197,6 +1231,7 @@ def classify_all_artifacts(
             "repetitive",
             "repetition_count",
             "ern_related",
+            "artifact_rejection_level",
             "label",
         ],
     )
@@ -1279,19 +1314,32 @@ def semi_auto_ica_cleaning(
         summary: quality summary dict
     """
 
-    # 1. Candidate / severe detection
-    all_intervals, severe_intervals = (
-        detect_artifacts(raw, cfg)
-    )
+    level = _effective_artifact_rejection_level(cfg)
+    raw_detection = raw.copy()
+    upgraded_periods = 0
 
-    # 2. Waveform analysis and classification
-    report = classify_all_artifacts(raw, all_intervals, severe_intervals, cfg)
+    # Period decisions are independent of candidate repetition protection.
+    # Promote local period REVIEWs to global BADs when their entire time is rejected.
+    if level >= 2:
+        for i, description in enumerate(raw_detection.annotations.description):
+            if description == "REVIEW_period" or description.startswith("REVIEW_period_independent_"):
+                raw_detection.annotations.description[i] = "BAD" + description[len("REVIEW"):]
+                raw_detection.annotations.ch_names[i] = ()
+                upgraded_periods += 1
+    print(f"Artifact rejection level {level}: upgraded {upgraded_periods} period annotations to global BAD.")
 
-    # 3. Add annotations
-    raw_ica = add_artifact_annotations(raw, report)
+    # Existing period BAD/REVIEW annotations remain outside candidate screening.
+    all_intervals, severe_intervals = detect_artifacts(raw_detection, cfg)
+    report = classify_all_artifacts(raw_detection, all_intervals, severe_intervals, cfg)
+    raw_ica = add_artifact_annotations(raw_detection, report)
 
-    # 4. Summary
-    summary = summarize_cleaning(raw, report)
+    summary = summarize_cleaning(raw_detection, report)
+    summary["artifact_rejection_level"] = level
+    summary["upgraded_period_annotations"] = upgraded_periods
+    summary["period_label_counts"] = dict(Counter(
+        str(description) for description in raw_detection.annotations.description
+        if str(description).startswith(("BAD_period", "REVIEW_period"))
+    ))
 
     return raw_ica, report, summary
 
@@ -1431,7 +1479,8 @@ def review_for_ica(
 
     if set(reviewed.info["bads"]) != set(raw.info["bads"]):
         from preprocess import ref_data
-        reviewed = ref_data(reviewed)
+        with timed_stage("Average reference after manual bad-channel changes"):
+            reviewed = ref_data(reviewed)
 
     output = Path(path_result) / p_id
     output.mkdir(parents=True, exist_ok=True)
@@ -1450,11 +1499,10 @@ def main(
 ) -> mne.io.BaseRaw:
     """Detect and review artifacts, export QC reports and save the pre-ICA EEG."""
 
-    # PeriodQCConfig is used before filtering in preprocess.main().
     cfg_detection = ICAPrep()
 
     raw_period = raw.copy()
-    # Period QC is performed once before filtering/reference by preprocess.main().
+    # Period QC annotations have already been added by preprocess.main().
 
     annotated_detection, report, summary = (
         semi_auto_ica_cleaning(raw_period, cfg_detection)
@@ -1473,10 +1521,11 @@ def main(
 
     raw_reviewed = review_for_ica(raw_ica, p_id, path_result)
     # Save EEG with reviewed annotations
-    raw_reviewed.save(
-        path_data/f"{p_id}_task_Flanker_eeg_before_ica.fif",
-        overwrite=True,
-    )
+    with timed_stage("Save pre-ICA EEG after artifact preparation"):
+        raw_reviewed.save(
+            path_data/f"{p_id}_task_Flanker_eeg_before_ica.fif",
+            overwrite=True,
+        )
 
     print("\nArtifact summary")
     print("\nLabel counts:")

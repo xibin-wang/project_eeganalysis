@@ -3,7 +3,7 @@
 Tasks:
 - Run continuous preprocessing and artifact preparation.
 - Fit ICA, classify components and optionally repeat validated review.
-- Apply ICA/baseline to response epochs and calculate ERN measures.
+- Apply ICA, optional interpolation, final reference and optional baseline to response epochs; calculate ERN.
 
 Inputs: Participant ID, data/result paths and filter/ICA/epoch settings.
 
@@ -14,8 +14,8 @@ Usage: Call analysis_individual(); supply epoch_config for final epochs/ERN.
 
 from __future__ import annotations
 
-from pipeline_logging import print, timed_step, timed_stage, participant_log
-from analysis_validation import match_bids_responses
+from pipeline_logging import print, timed_step, timed_stage, participant_log, log_interpolation, log_ica_attempt
+from analysis_validation import match_bids_responses, validate_ica_parameters, resolve_channel_names
 import pandas as pd
 import numpy as np
 import mne
@@ -24,9 +24,60 @@ from mne_icalabel.iclabel import iclabel_label_components
 from pathlib import Path
 
 from constants import*
-from preprocess import main as preprocess_local
+from preprocess import main as preprocess_local, ref_data, boundary_filtering
 from ica_preparation import main as ica_preparation, review_for_ica
 from typing import Literal
+from contextlib import contextmanager
+from contextvars import ContextVar
+from collections.abc import Iterator
+import logging
+
+
+_ica_attempts: ContextVar[dict[str, int] | None] = ContextVar("ica_attempts", default=None)
+
+
+@contextmanager
+def ica_attempt_limit(limit: int) -> Iterator[None]:
+    """Share one attempt budget across a participant's initial fit and requested refits."""
+    if _ica_attempts.get() is not None:
+        yield
+        return
+    token = _ica_attempts.set(dict(count=0, limit=limit))
+    try:
+        yield
+    finally:
+        _ica_attempts.reset(token)
+
+
+def start_ica_attempt(reason: str) -> None:
+    """Count a fit/restart and stop before starting an attempt beyond the budget."""
+    state = _ica_attempts.get()
+    if state is None:
+        return
+    if state["count"] >= state["limit"]:
+        raise RuntimeError(
+            f"ICA failed: maximum fitting attempts exceeded (limit={state['limit']}; "
+            "initial fit, numerical restarts and requested refits counted)."
+        )
+    state["count"] += 1
+    log_ica_attempt(state["count"], state["limit"], reason)
+
+
+class InfomaxAttemptFilter(logging.Filter):
+    """Bound native Infomax restarts using a context-local participant counter."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        """Intercept native restart notices; leave unrelated fits/logging unchanged."""
+        if _ica_attempts.get() is None or record.module != "infomax_":
+            return True
+        message = record.getMessage()
+        if "re-starting" in message:
+            start_ica_attempt("Infomax numerical restart")
+        # Verbose=True enables native restart notices without flooding every step.
+        return not message.startswith("step ")
+
+
+logging.getLogger("mne").addFilter(InfomaxAttemptFilter())
 
 
 @timed_step("ICA fitting")
@@ -35,30 +86,32 @@ def run_ica(
     cfg: ICAParameters,
 ) -> tuple[mne.io.BaseRaw, ICA]:
     """Fit ICA on a separate training copy while preserving the analysis data."""
+    validate_ica_parameters(cfg)
     raw_ica = raw_bids.copy().load_data()
-
-    if "boundary" in raw_ica.annotations.description:
-        raw_ica.annotations.rename({"boundary": "BAD_boundary"})
 
     # Optional if you want to train ICA with another highpass threshold
     if cfg.if_transfer:
-        raw_ica.filter(
-            l_freq=cfg.highpass_train,
-            h_freq=None,
-            skip_by_annotation=("edge", "bad", "boundary"),
-        )
+        with timed_stage("ICA training highpass"):
+            with boundary_filtering(raw_ica):
+                raw_ica.filter(
+                    l_freq=cfg.highpass_train,
+                    h_freq=None,
+                    skip_by_annotation=("edge", "bad"),
+                )
 
     picks = mne.pick_types(raw_ica.info, eeg=True, eog=False, exclude="bads")
 
     ica = ICA(
-        n_components=None,
+        n_components=cfg.component_number,
         method="infomax",
-        fit_params=dict(extended=True),
-        random_state=42,
-        max_iter="auto",
+        fit_params=dict(extended=True, verbose=True),
+        random_state=cfg.ica_seed,
+        max_iter=cfg.max_iterations,
     )
 
-    ica.fit(raw_ica, picks=picks, reject_by_annotation=True)
+    with ica_attempt_limit(cfg.max_attempts):
+        start_ica_attempt("initial fit or requested refit")
+        ica.fit(raw_ica, picks=picks, reject_by_annotation=True)
 
     return raw_ica, ica
 
@@ -139,10 +192,14 @@ def analysis_individual(
     p_id: str,
     folder_data: Path,
     path_result: Path | str,
-    epoch_config: ICAPrep | None = None,
+    epoch_config: ICAParameters | None = None,
     force: bool = False,
 ) -> tuple[mne.io.BaseRaw, mne.io.BaseRaw, ICA] | Literal["skipped"] | None:
     """Preprocess one participant, fit ICA and optionally export final epochs and ERN."""
+    validate_ica_parameters(ica_config)
+    if epoch_config is not None:
+        validate_ica_parameters(epoch_config)
+
     path_result = Path(path_result)
     path_data = Path(folder_data) / p_id / "eeg"
     path_result.joinpath(p_id).mkdir(parents=True, exist_ok=True)
@@ -157,31 +214,27 @@ def analysis_individual(
     )
 
     # ------------------------- Run ICA -----------------------------------
-    while True:
-        data_ica, ica = run_ica(
-            data_before_ica,
-            ica_config,
-            p_id=p_id,
-            path_data=path_data
-        )
-        if_re_run, ica_exclude = ica_eval(
-            data_ica,
-            ica,
-            ica_config,
-            p_id=p_id,
-            path_result=path_result
-        )
-        if not if_re_run or not ModeConfiguration().semi_auto:
-            break
-
+    with ica_attempt_limit(ica_config.max_attempts):
         while True:
-            decision = input("Review artifacts and rerun ICA? (y/n): ").strip().lower()
-            if decision in ("y", "n"):
+            data_ica, ica = run_ica(data_before_ica, ica_config)
+            if_re_run, ica_exclude = ica_eval(
+                data_ica,
+                ica,
+                ica_config,
+                p_id=p_id,
+                path_result=path_result
+            )
+            if not if_re_run or not ModeConfiguration().semi_auto:
                 break
-            print("Please enter y or n.")
-        if decision == "n":
-            break
-        data_before_ica = review_for_ica(data_before_ica, p_id, path_result)
+
+            while True:
+                decision = input("Review artifacts and rerun ICA? (y/n): ").strip().lower()
+                if decision in ("y", "n"):
+                    break
+                print("Please enter y or n.")
+            if decision == "n":
+                break
+            data_before_ica = review_for_ica(data_before_ica, p_id, path_result)
 
     with timed_stage("Save pre-ICA data and ICA model"):
         data_before_ica.save(
@@ -201,12 +254,13 @@ def analysis_individual(
 def make_epochs(
     data_ica: mne.io.BaseRaw,
     ica: ICA,
-    ica_prep_config: ICAPrep,
+    epoch_config: ICAParameters,
     p_id: str,
     path_data: Path,
     path_result: Path | str,
 ) -> mne.Epochs:
-    """Create response epochs, apply ICA and baseline, and export individual ERN measures."""
+    """Create configured epochs, apply ICA, optional interpolation/baseline and export ERN."""
+    validate_ica_parameters(epoch_config)
     response_idx = np.array(
         [
             i for i,
@@ -253,26 +307,55 @@ def make_epochs(
             data_ica,
             events=events,
             event_id={"response": 1},
-            tmin=ica_prep_config.response_window[0],
-            tmax=ica_prep_config.response_window[1],
+            tmin=epoch_config.epoch_window[0],
+            tmax=epoch_config.epoch_window[1],
             baseline=None,
             metadata=metadata,
             reject_by_annotation=True,
             preload=True,
         )
+        # Boundary events are not BAD intervals. Reject epochs containing their
+        # onset explicitly, including the first and last epoch samples.
+        boundary_samples = np.array([
+            ann["onset"] * data_ica.info["sfreq"]
+            for ann in data_ica.annotations
+            if "boundary" in str(ann["description"]).casefold()
+        ])
+        offsets = np.round(epochs.times[[0, -1]] * data_ica.info["sfreq"]).astype(int)
+        starts = epochs.events[:, 0] + offsets[0]
+        stops = epochs.events[:, 0] + offsets[1]
+        crosses_boundary = np.zeros(len(epochs), dtype=bool)
+        for sample in boundary_samples:
+            crosses_boundary |= (starts <= sample + 1e-7) & (stops >= sample - 1e-7)
+        epochs.drop(np.flatnonzero(crosses_boundary), reason="boundary")
 
-    with timed_stage("Apply ICA, baseline and save epochs"):
-        ica.apply(epochs)
-        epochs.apply_baseline((None,0))
-        epochs.save(path_data / f"{p_id}_task_Flanker_eeg_epochs.fif", overwrite=True)
+    with timed_stage("Apply ICA, interpolation, reference, optional baseline and save epochs"):
+        with timed_stage("ICA application to epochs"):
+            ica.apply(epochs)
+        if epoch_config.bad_channel_interpolation and epochs.info["bads"]:
+            with timed_stage("Bad-channel interpolation"):
+                interpolated_channels = list(epochs.info["bads"])
+                epochs.interpolate_bads(reset_bads=True)
+                log_interpolation(interpolated_channels)
+        else:
+            print("Bad-channel interpolation skipped: disabled or no channels remain marked bad.")
+        with timed_stage("Final average reference"):
+            epochs = ref_data(epochs)
+        if epoch_config.baseline_correction is not None:
+            with timed_stage("Baseline correction"):
+                epochs.apply_baseline(epoch_config.baseline_correction)
+        else:
+            print("Baseline correction disabled (baseline_correction=None).")
+        with timed_stage("Save final epochs"):
+            epochs.save(path_data / f"{p_id}_task_Flanker_eeg_epochs.fif", overwrite=True)
 
     with timed_stage("Calculate and save ERN"):
         cfg_ern = GroupParameters()
-        missing_roi = set(cfg_ern.roi_channels) - set(epochs.ch_names)
-        bad_roi = set(cfg_ern.roi_channels) & set(epochs.info["bads"])
+        roi_channels = resolve_channel_names(cfg_ern.roi_channels, epochs.ch_names)
+        bad_roi = set(roi_channels) & set(epochs.info["bads"])
 
-        if missing_roi or bad_roi or len(epochs) == 0:
-            raise ValueError(f"{p_id}: cannot calculate ERN; missing ROI={missing_roi}, bad ROI={bad_roi}, epochs={len(epochs)}")
+        if bad_roi or len(epochs) == 0:
+            raise ValueError(f"{p_id}: cannot calculate ERN; bad ROI={bad_roi}, epochs={len(epochs)}")
         tmin, tmax = cfg_ern.win_analysis_s
         time_mask = (epochs.times >= tmin - 1e-9) & (epochs.times <= tmax + 1e-9)
         if (
@@ -283,7 +366,7 @@ def make_epochs(
         ):
             raise ValueError(f"{p_id}: ERN window is not fully covered by epochs.")
         amplitudes = epochs.get_data(
-            picks=list(cfg_ern.roi_channels),
+            picks=roi_channels,
             units="uV"
         ).mean(axis=1)[:, time_mask].mean(axis=1)
 
@@ -314,7 +397,7 @@ def make_epochs(
                 mean_ern_uv=ern,
                 mean_crn_uv=crn,
                 delta_ern_uv=ern-crn,
-                roi=",".join(cfg_ern.roi_channels),
+                roi=",".join(roi_channels),
                 tmin_s=tmin,
                 tmax_s=tmax
             ))

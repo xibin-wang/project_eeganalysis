@@ -12,7 +12,7 @@ Usage: Run deliberately after individual processing; this is not a test suite.
 from __future__ import annotations
 import mne
 import pandas as pd
-from constants import PathConstants, ICAPrep
+from constants import PathConstants, ICAParameters
 from bids_correction import prepared_data
 from analysis_validation import participant_paths
 from ica import make_epochs
@@ -37,7 +37,7 @@ def main() -> mne.Epochs:
     return make_epochs(
         raw,
         ica,
-        ICAPrep(),
+        ICAParameters(),
         participant,
         paths["epochs"].parent,
         path_result

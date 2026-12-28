@@ -1,14 +1,15 @@
 """Combine completed participant results for group ERP and statistical analysis.
 
 Tasks:
-- Validate inputs and reuse ERN CSV files, with epoch-based fallback.
+- Review weighted ICLabel Other shares, validate inputs and reuse ERN CSV files with epoch fallback.
 - Export trial amplitudes, compact participant ERPs and comparison plots.
 - Fit the random-intercept LMM and pooled Delta ERN-PSWQ correlation.
 - Record exclusions, diagnostics and current group-output status.
 
 Inputs: Participant table, group settings, active data root and path_result.
 
-Outputs: Group TSV/NPZ tables, ERP figure, model and run-state JSON.
+Outputs: Group TSV/NPZ tables, ERP figure, model and run-state JSON in
+         path_result/group_analysis; participant inputs remain in path_result/<ID>.
 
 Usage: Call main() from main.py or import individual analysis functions.
 """
@@ -16,7 +17,7 @@ Usage: Call main() from main.py or import individual analysis functions.
 from __future__ import annotations
 
 from pipeline_logging import print
-from analysis_validation import participant_paths, load_completed_epochs, validate_ern_summary, write_run_state
+from analysis_validation import participant_paths, load_completed_epochs, validate_ern_summary, write_run_state, resolve_channel_names
 import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
@@ -38,6 +39,97 @@ from statsmodels.regression.mixed_linear_model import MixedLMResultsWrapper
 
 SubjectERPs: TypeAlias = dict[tuple[str, float, int], NDArray[np.float64]]
 ConditionERPs: TypeAlias = dict[tuple[float, int], NDArray[np.float64]]
+
+
+def group_output_dir(path_result: Path | str) -> Path:
+    """Create the group-output directory beneath the shared project result root."""
+    output = Path(path_result) / "group_analysis"
+    output.mkdir(parents=True, exist_ok=True)
+    return output
+
+
+def review_group_iclabel(
+    participant_info: pd.DataFrame,
+    group_config: GroupParameters,
+    path_result: Path | str,
+) -> tuple[pd.DataFrame, str]:
+    """Report weighted Other shares and request a group-entry decision when flagged.
+
+    Use all fitted components, including rejected ones, and zero-based component
+    indices: weight = N - component + 1. Unreadable reports are flagged for an
+    explicit decision. This function never deletes individual outputs.
+    """
+    threshold = group_config.iclabel_weighted_other_threshold
+    if not np.isfinite(threshold) or not 0 <= threshold <= 1:
+        raise ValueError("iclabel_weighted_other_threshold must be between 0 and 1.")
+
+    records = []
+    for pid in participant_info["participant_id"].dropna().unique():
+        path = Path(path_result) / pid / f"{pid}_iclabel.tsv"
+        record = dict(
+            participant_id=pid, n_components=0, other_components=0,
+            other_fraction=np.nan, weighted_other_fraction=np.nan,
+            threshold=threshold, flagged=False, included=True, decision="not_needed", reason="",
+        )
+        try:
+            table = pd.read_csv(path, sep="\t")
+            n_components = len(table)
+            components = pd.to_numeric(table["component"], errors="raise").to_numpy()
+            if not n_components or not np.array_equal(np.sort(components), np.arange(n_components)):
+                raise ValueError("Component indices must be unique and cover 0 through N-1.")
+            if table["label"].isna().any():
+                raise ValueError("ICLabel categories are missing.")
+            other = table["label"].astype(str).str.strip().str.casefold().eq("other").to_numpy()
+            weights = n_components - components + 1
+            fraction = float(weights[other].sum() / weights.sum())
+            record.update(
+                n_components=n_components, other_components=int(other.sum()),
+                other_fraction=float(other.mean()), weighted_other_fraction=fraction,
+                flagged=fraction > threshold,
+                reason="Weighted Other exceeds threshold." if fraction > threshold else "",
+            )
+        except (OSError, ValueError, KeyError) as exc:
+            record.update(flagged=True, reason=f"ICLabel report unavailable/invalid: {exc}")
+        records.append(record)
+
+    checks = pd.DataFrame(records, columns=[
+        "participant_id", "n_components", "other_components", "other_fraction",
+        "weighted_other_fraction", "threshold", "flagged", "included", "decision", "reason",
+    ])
+    if checks.empty:
+        return checks, "not_needed"
+
+    display = checks[["participant_id", "n_components", "other_components", "flagged"]].copy()
+    display["Other_percent"] = checks.other_fraction * 100
+    display["Weighted_Other_percent"] = checks.weighted_other_fraction * 100
+    print("ICLabel group-entry check: weight = N - zero-based component + 1.")
+    print(display.sort_values("Weighted_Other_percent", ascending=False).to_string(
+        index=False, float_format=lambda value: f"{value:.2f}"
+    ))
+    if not checks.flagged.any():
+        return checks, "not_needed"
+
+    print(f"Weighted Other exceeds {threshold:.0%}, or could not be assessed, for:")
+    print(checks.loc[checks.flagged, ["participant_id", "reason"]].to_string(index=False))
+    print("Consider removing/regenerating these individual results using a higher automatic "
+          "artifact_rejection_level or semi_auto=True before group analysis.")
+    print("No result files will be deleted by this menu. Force inclusion only overrides this "
+          "ICLabel check; normal input/configuration validation still applies.")
+    while True:
+        decision = input(
+            "1. Left these participants out of this group analysis\n"
+            "2. Forced using all participants in this group analysis\n"
+            "3. Exit to rerun individual analysis\n"
+        ).strip()
+        if decision in ("1", "2", "3"):
+            break
+        print("Please enter 1, 2 or 3.")
+    checks["decision"] = decision
+    if decision == "1":
+        checks["included"] = ~checks.flagged
+    elif decision == "3":
+        checks["included"] = False
+    return checks, decision
 
 
 def compute_roi_erps(subject_erps: SubjectERPs) -> ConditionERPs:
@@ -69,8 +161,7 @@ def plot_roi_erps(
     if not cong_levels:
         raise ValueError("No Congruency levels available for ERP plotting.")
 
-    path_result = Path(path_result)
-    path_result.mkdir(parents=True, exist_ok=True)
+    path_output = group_output_dir(path_result)
 
     fig, axes = plt.subplots(
         int(np.ceil(len(cong_levels) / 2)), 2,
@@ -118,7 +209,7 @@ def plot_roi_erps(
 
     try:
         fig.savefig(
-            path_result / "ROI_ERP_comparison.png",
+            path_output / "ROI_ERP_comparison.png",
             dpi=300,
             bbox_inches="tight"
         )
@@ -137,13 +228,13 @@ def read_roi_based(
     """Return condition-level model rows and compact subject-condition ERP means."""
 
     path_result = Path(path_result) if path_result is not None else PathConstants().FOLDER_RESULT
-    path_result.mkdir(parents=True, exist_ok=True)
+    path_output = group_output_dir(path_result)
     expected = dict(
         filters=asdict(FilterParameters()),
         period_qc=asdict(PeriodQCConfig()),
         artifact_detection=asdict(ICAPrep()),
         ica=asdict(ICAParameters()),
-        epochs=asdict(ICAPrep())
+        epochs=dict(asdict(ICAParameters()), final_reference="average_after_ica_and_interpolation")
     )
     expected = json.loads(json.dumps(expected))
 
@@ -161,7 +252,7 @@ def read_roi_based(
     config_hash = hashlib.sha256(
         json.dumps(config, sort_keys=True).encode()
     ).hexdigest()
-    (path_result / "group_analysis_config.json").write_text(
+    (path_output / "group_analysis_config.json").write_text(
         json.dumps(
             dict(
                 created_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -186,7 +277,7 @@ def read_roi_based(
     ]
     cells, compact_erps, file_checks = [], {}, []
     times_ms = None
-    trial_output = path_result / "ROI_based_trial_amplitudes.tsv"
+    trial_output = path_output / "ROI_based_trial_amplitudes.tsv"
     pd.DataFrame(columns=[
         "participant",
         "Trial",
@@ -224,11 +315,12 @@ def read_roi_based(
                     if label != "epochs":
                         record[f"{label}_sha256"] = hashlib.sha256(file.read_bytes()).hexdigest()
             epochs, md, levels = load_completed_epochs(paths, participant_id, expected)
-            missing_roi = set(group_config.roi_channels) - set(epochs.ch_names)
-            bad_roi = set(group_config.roi_channels) & set(epochs.info["bads"])
+            roi_channels = resolve_channel_names(group_config.roi_channels, epochs.ch_names)
+            bad_roi = set(roi_channels) & set(epochs.info["bads"])
+            record["roi_channels"] = ",".join(roi_channels)
 
-            if missing_roi or bad_roi or not len(epochs):
-                raise ValueError(f"Invalid ROI or empty epochs: missing={missing_roi}, bad={bad_roi}, n={len(epochs)}")
+            if bad_roi or not len(epochs):
+                raise ValueError(f"Invalid ROI or empty epochs: bad={bad_roi}, n={len(epochs)}")
 
             try:
                 condition_df = validate_ern_summary(
@@ -262,7 +354,7 @@ def read_roi_based(
                 )
             ):
                 raise ValueError("Epoch time axis differs from already included participants.")
-            data = epochs.get_data(picks=list(group_config.roi_channels), units="uV")
+            data = epochs.get_data(picks=roi_channels, units="uV")
             if not np.isfinite(data).all():
                 raise ValueError("ROI waveforms contain non-finite samples.")
 
@@ -324,7 +416,7 @@ def read_roi_based(
 
     manifest = pd.DataFrame(file_checks)
     manifest.to_csv(
-        path_result / "group_input_manifest.tsv",
+        path_output / "group_input_manifest.tsv",
         sep="\t",
         index=False,
         na_rep="n/a"
@@ -334,7 +426,7 @@ def read_roi_based(
         ignore_index=True
     ) if cells else pd.DataFrame(columns=columns)
     cell_df.to_csv(
-        path_result / "ROI_ERN_condition_amplitudes.tsv",
+        path_output / "ROI_ERN_condition_amplitudes.tsv",
         sep="\t",
         index=False,
         na_rep="n/a"
@@ -346,9 +438,9 @@ def read_roi_based(
     pd.DataFrame(
         index,
         columns=["wave_key", "participant", "Congruency", "ACC"]
-    ).to_csv(path_result / "group_subject_condition_erps.tsv", sep="\t", index=False)
+    ).to_csv(path_output / "group_subject_condition_erps.tsv", sep="\t", index=False)
     np.savez_compressed(
-        path_result / "group_subject_condition_erps.npz",
+        path_output / "group_subject_condition_erps.npz",
         times_ms=times_ms if times_ms is not None else np.array([]),
         **{f"erp_{i}": wave for i, wave in enumerate(compact_erps.values())}
     )
@@ -364,9 +456,9 @@ def roi_based_analysis(
 ) -> tuple[MixedLMResultsWrapper | None, pd.DataFrame]:
     """Fit the unchanged model using validated participant-condition scalar values."""
 
-    path_result = Path(path_result)
-    path_result.mkdir(parents=True, exist_ok=True)
+    path_output = group_output_dir(path_result)
     checks, diff_df, result = [], pd.DataFrame(), None
+    output_files = []
 
     try:
         data_roi_df = validate_ern_summary(data_roi_df, participant_id=None)
@@ -404,11 +496,12 @@ def roi_based_analysis(
         diff_df.loc[diff_df["Sex"].isna(), "exclusion_reason"] += "missing Sex; "
         diff_df["included"] = diff_df["exclusion_reason"].eq("") & np.isfinite(diff_df["ACC_diff"]) & diff_df["Congruency"].notna()
         diff_df.to_csv(
-            path_result / "group_cell_checks.tsv",
+            path_output / "group_cell_checks.tsv",
             sep="\t",
             index=False,
             na_rep="n/a"
         )
+        output_files.append("group_cell_checks.tsv")
         checks.append(dict(
             check="trial_and_cell_counts",
             passed=True,
@@ -452,12 +545,13 @@ def roi_based_analysis(
         diff_df["Congruency"] = pd.Categorical(diff_df["Congruency"], categories=levels)
         diff_df["Sex"] = diff_df["Sex"].astype("category").cat.remove_unused_categories()
         diff_df.to_csv(
-            path_result / "LMM_input.tsv",
+            path_output / "LMM_input.tsv",
             sep="\t",
             index=False,
             na_rep="n/a"
         )
 
+        output_files.append("LMM_input.tsv")
         model = sm.mixedlm(
             "ACC_diff ~ C(Congruency) + PSWQ + C(Sex)",
             data=diff_df,
@@ -488,10 +582,10 @@ def roi_based_analysis(
             or not np.isfinite(result.bse_fe).all()
         ):
             raise ValueError("Model did not converge or fixed-effect estimates/SEs are invalid.")
-        print(result.summary())
+        print(result.summary(alpha=group_config.alpha))
 
         fe_names = result.fe_params.index
-        confidence = result.conf_int().loc[fe_names]
+        confidence = result.conf_int(alpha=group_config.alpha).loc[fe_names]
         result_df = pd.DataFrame({
             "Effect": fe_names,
             "Beta": result.fe_params.values,
@@ -502,8 +596,10 @@ def roi_based_analysis(
             "CI_upper": confidence[1].values,
         })
 
-        result.save(path_result / "LMM_model.pickle")
-        result_df.to_csv(path_result / "LMM_results.tsv", sep="\t", index=False)
+        result.save(path_output / "LMM_model.pickle")
+        output_files.append("LMM_model.pickle")
+        result_df.to_csv(path_output / "LMM_results.tsv", sep="\t", index=False)
+        output_files.append("LMM_results.tsv")
 
         significant = result_df.loc[result_df["Effect"].ne("Intercept") & result_df["p"].lt(group_config.alpha) & np.isfinite(result_df["p"])]
         for row in significant.itertuples(index=False):
@@ -521,15 +617,18 @@ def roi_based_analysis(
             passed=False,
             detail=f"{type(exc).__name__}: {exc}"
         ))
-        print(f"Group analysis stopped: {exc}")
+        print(f"Mixed-effects model failed: {exc}; inspect group_fit_checks.tsv. Other group stages retain their own status.")
         result = None
     finally:
         pd.DataFrame(checks, columns=["check", "passed", "detail"]).to_csv(
-            path_result / "group_fit_checks.tsv",
+            path_output / "group_fit_checks.tsv",
             sep="\t",
             index=False,
             na_rep="n/a"
         )
+
+        output_files.append("group_fit_checks.tsv")
+        diff_df.attrs["output_files"] = output_files
 
     return result, diff_df
 
@@ -541,8 +640,7 @@ def export_pswq_correlation(
     alpha: float = 0.05,
 ) -> dict[str, Any]:
     """Export unadjusted Pearson r using one pooled error-minus-correct value per person."""
-    path_result = Path(path_result)
-    path_result.mkdir(parents=True, exist_ok=True)
+    path_output = group_output_dir(path_result)
     summary = dict(
         method="Pearson",
         n=0,
@@ -633,19 +731,166 @@ def export_pswq_correlation(
         summary.update(status="failed", reason=f"{type(exc).__name__}: {exc}")
 
     pooled.to_csv(
-        path_result / "PSWQ_correlation_input.tsv",
+        path_output / "PSWQ_correlation_input.tsv",
         sep="\t",
         index=False,
         na_rep="n/a"
     )
     pd.DataFrame([summary]).to_csv(
-        path_result / "PSWQ_correlation.tsv",
+        path_output / "PSWQ_correlation.tsv",
         sep="\t",
         index=False,
         na_rep="n/a"
     )
 
     return summary
+
+
+def write_group_summary(
+    participant_info: pd.DataFrame,
+    group_config: GroupParameters,
+    folder_data: Path | str,
+    path_result: Path | str,
+    state: dict[str, Any],
+    cells: pd.DataFrame | None,
+    model: MixedLMResultsWrapper | None,
+    correlation: dict[str, Any] | None,
+) -> None:
+    """Summarize this attempt's non-image operations, exclusions and statistical results."""
+    output = group_output_dir(path_result)
+    files = set(state["outputs"])
+    analysis_status = (
+        "cancelled" if state["status"] == "cancelled"
+        else "failed" if state["error"] else "no_inputs" if cells is not None and cells.empty
+        else "completed" if state["model_status"] == state["correlation_status"] == "completed"
+        else "partial"
+    )
+    lines = [
+        "GROUP ANALYSIS SUMMARY",
+        f"Non-image analysis status: {analysis_status}",
+        f"Started (UTC): {state['started_utc']}",
+        f"Ended (UTC): {state['ended_utc']}",
+        f"Error: {state['error'] or 'none'}",
+        f"Active data: {Path(folder_data).resolve()}",
+        f"Participant result root: {Path(path_result).resolve()}",
+        f"Group output directory: {output.resolve()}",
+        "",
+        "SETTINGS AND OPERATIONS",
+        f"ROI channels: {', '.join(group_config.roi_channels)}",
+        f"Amplitude window (s): {group_config.win_analysis_s}",
+        "Amplitude unit: uV; ROI channels and time samples are averaged.",
+        "Delta ERN: incorrect minus correct.",
+        f"Alpha: {group_config.alpha:g}; confidence level: {1-group_config.alpha:g}",
+        "Input policy: validate completed epochs and source/configuration compatibility.",
+        "Reuse compatible individual ERN CSVs; otherwise recompute condition amplitudes from epochs.",
+        "CSV fallback does not create or overwrite individual submission CSVs.",
+        "Extract trial ROI amplitudes and compact participant-condition ERP arrays from epochs.",
+        f"Input/ROI extraction: {'completed' if cells is not None else 'not completed'}",
+        f"Pearson correlation: {state['correlation_status']}",
+        f"Mixed-effects model: {state['model_status']}",
+        "",
+        "PARTICIPANTS AND INPUT SOURCES",
+        f"Participants presented to group analysis: {participant_info.get('participant_id', pd.Series(dtype=str)).nunique()}",
+    ]
+
+    def read_current_table(name: str) -> pd.DataFrame:
+        """Read only a table registered as written during this attempt."""
+        if name not in files:
+            return pd.DataFrame()
+        try:
+            return pd.read_csv(output / name, sep="\t")
+        except pd.errors.EmptyDataError:
+            return pd.DataFrame()
+
+    def append_table(title: str, table: pd.DataFrame) -> None:
+        """Append a complete readable table without console truncation."""
+        lines.extend(["", title, table.to_string(index=False, float_format=lambda x: f"{x:.6g}")
+                      if not table.empty else "No rows available."])
+
+    entry_path = output / "group_entry_checks.tsv"
+    if entry_path.is_file():
+        files.add("group_entry_checks.tsv")
+        entry = pd.read_csv(entry_path, sep="\t")
+        lines.append(f"Main entry screening: {len(entry)} checked; {int(entry.included.sum())} eligible.")
+        append_table("ENTRY EXCLUSIONS", entry.loc[~entry.included, ["participant_id", "reason"]])
+    iclabel_checks = read_current_table("group_iclabel_checks.tsv")
+    if not iclabel_checks.empty:
+        lines.extend([
+            "",
+            "ICLABEL GROUP-ENTRY CHECK",
+            "Weights: N - zero-based component + 1; all fitted components, before rejection.",
+            f"Weighted Other threshold: > {group_config.iclabel_weighted_other_threshold:.0%}",
+            f"Decision: {state['iclabel_decision']} (1=exclude flagged, 2=force all, 3=return to individual analysis, not_needed=no flagged inputs)",
+            f"Flagged: {int(iclabel_checks.flagged.sum())}; selected to proceed: {int(iclabel_checks.included.sum())}",
+        ])
+        append_table("ICLABEL PARTICIPANT STATISTICS AND DECISIONS", iclabel_checks)
+    manifest = read_current_table("group_input_manifest.tsv")
+    if not manifest.empty:
+        included = manifest.loc[manifest.included]
+        lines.extend([
+            f"Inputs included: {len(included)}; excluded: {len(manifest)-len(included)}",
+            f"Retained epochs across included inputs: {int(included.n_epochs.sum())}",
+            f"Condition-amplitude sources: {included.model_source.value_counts().to_dict()}",
+        ])
+        append_table("INPUT EXCLUSIONS", manifest.loc[~manifest.included, ["participant_id", "reason"]])
+        append_table("CSV FALLBACK DETAILS", included.loc[
+            included.model_source.eq("epochs_recomputed"), ["participant_id", "cache_reason"]
+        ])
+    else:
+        lines.append("Input manifest unavailable or contains no participants.")
+    if cells is not None and not cells.empty:
+        lines.extend([
+            f"Condition cells: {len(cells)}",
+            f"Incorrect trials: {int(cells.n_error.sum())}; correct trials: {int(cells.n_correct.sum())}",
+        ])
+        descriptive = cells.groupby("Congruency").agg(
+            participants=("participant", "nunique"),
+            valid_delta_cells=("ACC_diff", "count"),
+            n_error=("n_error", "sum"), n_correct=("n_correct", "sum"),
+            mean_ern_uv=("mean_ern_uv", "mean"), mean_crn_uv=("mean_crn_uv", "mean"),
+            mean_delta_uv=("ACC_diff", "mean"), sd_delta_uv=("ACC_diff", "std"),
+        ).reset_index()
+        append_table("CONDITION DESCRIPTIVES (available participant means; unweighted)", descriptive)
+
+    lines.extend(["", "POOLED DELTA ERN / PSWQ CORRELATION",
+                  "One observation per participant; pool incorrect and correct trials separately across conditions.",
+                  "Unadjusted two-sided Pearson correlation; Sex is not a covariate."])
+    if correlation is not None:
+        lines.extend(f"{key}: {correlation[key]}" for key in (
+            "status", "n", "r", "p", "ci_lower", "ci_upper", "confidence_level", "reason"
+        ))
+        pooled = read_current_table("PSWQ_correlation_input.tsv")
+        if not pooled.empty:
+            append_table("CORRELATION EXCLUSIONS", pooled.loc[~pooled.included, ["participant", "reason"]])
+    else:
+        lines.append("Not reached.")
+
+    lines.extend(["", "LINEAR MIXED-EFFECTS MODEL",
+                  "Formula: ACC_diff ~ C(Congruency) + PSWQ + C(Sex)",
+                  "Participant random intercept; estimation: REML."])
+    cell_checks = read_current_table("group_cell_checks.tsv")
+    if not cell_checks.empty:
+        selected = cell_checks.loc[cell_checks.included]
+        lines.append(f"Eligible model cells: {len(selected)}/{len(cell_checks)}; participants: {selected.participant.nunique()}")
+        append_table("MODEL CELL EXCLUSIONS", cell_checks.loc[
+            ~cell_checks.included, ["participant", "Congruency", "exclusion_reason"]
+        ])
+    if model is not None:
+        lines.extend([
+            f"Converged: {model.converged}; observations: {int(model.nobs)}",
+            f"Random-intercept variance: {float(np.asarray(model.cov_re)[0, 0]):.6g}",
+            f"Residual variance: {model.scale:.6g}; log likelihood: {model.llf:.6g}",
+        ])
+        effects = read_current_table("LMM_results.tsv")
+        append_table("FIXED EFFECTS", effects)
+        significant = effects.loc[effects.Effect.ne("Intercept") & effects.p.lt(group_config.alpha), "Effect"]
+        lines.append("Significant non-intercept effects: " + (", ".join(significant) or "none"))
+    else:
+        lines.append("No successful model available for this attempt.")
+    append_table("MODEL CHECKS AND WARNINGS", read_current_table("group_fit_checks.tsv"))
+    lines.extend(["", "CURRENT NON-IMAGE OUTPUTS", "group_analysis_state.json"])
+    lines.extend(sorted(name for name in files if Path(name).suffix.lower() not in {".png", ".jpg", ".jpeg", ".svg", ".pdf"}))
+    (output / "group_analysis_summary.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def main(
@@ -655,9 +900,9 @@ def main(
     path_result: Path | str,
 ) -> dict[str, Any]:
     """Run group data loading, correlation, plotting and LMM with stage status tracking."""
-    path_result = Path(path_result)
-    path_result.mkdir(parents=True, exist_ok=True)
-    state_path = path_result / "group_analysis_state.json"
+    presented_info = participant_info.copy()
+    path_output = group_output_dir(path_result)
+    state_path = path_output / "group_analysis_state.json"
     state = dict(
         status="running",
         started_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -668,8 +913,23 @@ def main(
         error=""
     )
     write_run_state(state_path, state)
+    cells = model = correlation = None
 
     try:
+        print("Group step 1: weighted ICLabel Other screening.")
+        iclabel_checks, decision = review_group_iclabel(participant_info, group_config, path_result)
+        iclabel_checks.to_csv(path_output / "group_iclabel_checks.tsv", sep="\t", index=False)
+        state["outputs"].append("group_iclabel_checks.tsv")
+        state["iclabel_decision"] = decision
+        if decision == "3":
+            state["status"] = "cancelled"
+            print("Group analysis cancelled. Return to individual analysis; use Force rerun "
+                  "to regenerate existing results. Edit constants.py and restart to change "
+                  "the artifact level or manual mode.")
+            return state
+        selected_ids = iclabel_checks.loc[iclabel_checks.included, "participant_id"]
+        participant_info = participant_info.loc[participant_info.participant_id.isin(selected_ids)].copy()
+        print(f"Group step 2: ROI input validation/extraction for {len(participant_info)} selected participants.")
         cells, erps, times = read_roi_based(
             group_config,
             participant_info,
@@ -684,6 +944,7 @@ def main(
             "group_subject_condition_erps.npz",
             "group_analysis_config.json"
         ])
+        print("Group step 3: pooled Delta ERN / PSWQ correlation.")
         correlation = export_pswq_correlation(
             participant_info,
             cells,
@@ -694,27 +955,22 @@ def main(
         state["outputs"].extend(["PSWQ_correlation.tsv", "PSWQ_correlation_input.tsv"])
         if erps:
             try:
+                print("Group step 4: descriptive ROI ERP plotting.")
                 plot_roi_erps(compute_roi_erps(erps), times, group_config, path_result)
                 state["plot_status"] = "completed"
                 state["outputs"].append("ROI_ERP_comparison.png")
             except Exception as exc:
                 state.update(plot_status="failed", plot_error=str(exc))
                 print(f"ERP plotting failed: {exc}; continuing with model analysis.")
-        model, _ = roi_based_analysis(
+        print("Group step 5: random-intercept LMM (REML).")
+        model, model_cells = roi_based_analysis(
             participant_info,
             cells,
             path_result,
             group_config
         )
         state["model_status"] = "completed" if model is not None else "failed"
-        state["outputs"].append("group_fit_checks.tsv")
-        if model is not None:
-            state["outputs"].extend([
-                "LMM_model.pickle",
-                "LMM_results.tsv",
-                "LMM_input.tsv",
-                "group_cell_checks.tsv"
-            ])
+        state["outputs"].extend(model_cells.attrs["output_files"])
         successful = model is not None and correlation["status"] == "completed"
         state["status"] = (
             "no_inputs"
@@ -727,6 +983,18 @@ def main(
         raise
     finally:
         state["ended_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        state["outputs"].append("group_analysis_summary.txt")
+        try:
+            write_group_summary(presented_info, group_config, folder_data, path_result,
+                                state, cells, model, correlation)
+        except Exception as exc:
+            state["outputs"].remove("group_analysis_summary.txt")
+            state["summary_error"] = f"{type(exc).__name__}: {exc}"
+            if state["status"] == "completed":
+                state["status"] = "partial"
+            print(f"Group summary could not be written: {exc}")
         write_run_state(state_path, state)
+        print(f"Group analysis finished: {state['status']}; model={state['model_status']}, "
+              f"correlation={state['correlation_status']}, plot={state['plot_status']}.")
 
     return state

@@ -30,7 +30,7 @@ def event_correction(
     participant_id: str,
     repair: bool,
 ) -> tuple[bool, bool, bool]:
-    """Validate SET/BIDS events and repair missing durations when requested."""
+    """Validate SET/BIDS events, repair ordinary durations and set boundary duration to zero."""
 
     # Validate every event one-to-one, including duplicate markers.
     prefix = folder / participant_id / "eeg" / f"{participant_id}_task-Flanker"
@@ -69,6 +69,9 @@ def event_correction(
         events["duration"],
         errors="raise"
     ) if "duration" in events else pd.Series(np.nan, index=events.index)
+    boundary = codes.eq("boundary")
+    boundary_changed = bool((duration[boundary].isna() | duration[boundary].ne(0)).any())
+    duration.loc[boundary] = 0.0
     missing = duration.isna()
     tolerance = max(2e-6, 1e-6 / raw_set.info["sfreq"])
     onset_fixed = False
@@ -76,7 +79,7 @@ def event_correction(
     # Accept existing seconds first; sample/sfreq is used only during a required repair.
     candidates = [events["onset"]]
 
-    if repair and missing.any() and "sample" in events:
+    if repair and "sample" in events:
         candidates.append(pd.to_numeric(
             events["sample"],
             errors="raise"
@@ -101,6 +104,10 @@ def event_correction(
         index=aligned.index
     ).reindex(events.index)
 
+    # A boundary is a discontinuity event, not a retained-data exclusion interval.
+    # Do not recover its removed-data duration from SET (which may also be unknown).
+    expected_duration.loc[boundary] = 0.0
+
     if not np.isfinite(expected_duration).all() or (expected_duration < 0).any():
         raise ValueError(f"{participant_id}: SET contains unknown or negative durations.")
 
@@ -115,7 +122,7 @@ def event_correction(
     if missing.any() and not repair:
         raise ValueError(f"{participant_id}: missing durations require correction.")
 
-    if missing.any():
+    if missing.any() or boundary_changed or onset_fixed:
         events["onset"] = onsets
         events["duration"] = duration.fillna(expected_duration)
         events.to_csv(event_path, sep="\t", index=False, na_rep="n/a")
@@ -141,13 +148,15 @@ def event_correction(
     # Compare Raw annotations as well, after MNE applies the same range clipping.
     annotations_set = raw_set.annotations.to_data_frame(time_format=None)
 
-    if skipped_boundary:
-        annotations_set = annotations_set.iloc[1:]
-
     annotations_bids = raw_bids.annotations.to_data_frame(time_format=None)
 
     for frame in (annotations_set, annotations_bids):
         frame["code"] = frame["description"].str.strip().str.casefold().str.removeprefix("x")
+
+    # Validate ordinary annotations after clipping. Boundary onsets were checked
+    # against the original SET above; their durations deliberately differ.
+    annotations_set = annotations_set.loc[annotations_set["code"] != "boundary"]
+    annotations_bids = annotations_bids.loc[annotations_bids["code"] != "boundary"]
 
     annotations_set = annotations_set.sort_values(
         ["onset", "code", "duration"],
@@ -172,7 +181,7 @@ def event_correction(
     ))):
         raise ValueError(f"{participant_id}: read_raw_bids/EEGLAB timing or duration differs.")
 
-    return bool(missing.any()), onset_fixed, skipped_boundary
+    return bool(missing.any() or boundary_changed), onset_fixed, skipped_boundary
 
 
 def prepared_data(path_result: Path | str) -> Path | None:
@@ -287,7 +296,13 @@ def main(
             needs_duration[participant_id] = "duration" not in events or pd.to_numeric(
                 events["duration"],
                 errors="raise"
-            ).isna().any()
+            ).isna().any() or (
+                "duration" in events
+                and pd.to_numeric(events.loc[
+                    events["value"].astype(str).str.strip().str.casefold().str.removeprefix("x").eq("boundary"),
+                    "duration"
+                ], errors="raise").ne(0).any()
+            )
         except Exception as exc:
             needs_duration[participant_id] = False
             scan_errors[participant_id] = str(exc)
