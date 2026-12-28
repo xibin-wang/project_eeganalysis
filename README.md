@@ -421,7 +421,13 @@ If any participant exceeds the threshold (or their ICLabel report cannot be read
 2. `Forced using all participants in this group analysis`: retain all candidates, while still applying normal input/configuration validation.
 3. `Exit to rerun individual analysis`: cancel this group attempt; the interactive main program returns to the individual menu. Use force rerun to regenerate existing results; edit `constants.py` and restart to change the artifact level or manual mode.
 
-The prompt recommends regenerating problematic individual results with a higher artifact level or manual review. It does not delete any individual files. With no flagged participants, analysis proceeds without this extra prompt. Statistics and decisions are saved in `group_iclabel_checks.tsv` and included in the group summary. Cancellation records `status=cancelled` and does not run ROI extraction, correlation, plotting or model fitting.
+**When weighted Other exceeds the threshold and the current `ICAPrep.artifact_rejection_level < 2`, a warning recommends rerunning preprocessing with a stricter automatic artifact-rejection level and lists the participant IDs to reprocess.**
+
+**When weighted Other exceeds the threshold and the current `ICAPrep.artifact_rejection_level >= 2`, a warning recommends rerunning preprocessing in manual mode (`ModeConfiguration.semi_auto=True`), taking the current automatic level into account, and lists the participant IDs to reprocess.**
+
+The recommendation uses the current configured automatic level. It is also saved for each above-threshold participant in the `recommendation` column of `group_iclabel_checks.tsv` and included in the group summary. Unavailable/invalid ICLabel reports are listed with their own reasons and still require an entry decision; they are not described as measured high Other values.
+
+The prompt does not delete any individual files. With no flagged participants, analysis proceeds without this extra prompt. Statistics and decisions are saved in `group_iclabel_checks.tsv` and included in the group summary. Cancellation records `status=cancelled` and does not run ROI extraction, correlation, plotting or model fitting.
 
 ### 10.1 Configuration and input validation
 
@@ -525,7 +531,7 @@ The batch status file remains at `<reports>/preprocessing_batch_status.tsv`; it 
 | `group_subject_condition_erps.tsv` | NPZ wave-key index: participant, Congruency, ACC. |
 | `group_subject_condition_erps.npz` | `times_ms` and `erp_<index>` ROI means in uV. |
 | `group_cell_checks.tsv` | Counts, covariate availability and exclusion reasons. |
-| `group_iclabel_checks.tsv` | ICLabel Other counts, raw/ordinal-weighted shares, threshold flags and the group-entry decision. |
+| `group_iclabel_checks.tsv` | ICLabel Other counts, raw/ordinal-weighted shares, threshold flags, level-dependent rerun recommendations and the group-entry decision. |
 | `group_fit_checks.tsv` | Pre-fit checks, design rank, fit warnings and final status. |
 | `LMM_input.tsv` | Model input after exclusions. |
 | `LMM_model.pickle`, `LMM_results.tsv` | Model and fixed-effect table when fitting succeeds. |

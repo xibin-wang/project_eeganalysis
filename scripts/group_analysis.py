@@ -70,6 +70,7 @@ def review_group_iclabel(
             participant_id=pid, n_components=0, other_components=0,
             other_fraction=np.nan, weighted_other_fraction=np.nan,
             threshold=threshold, flagged=False, included=True, decision="not_needed", reason="",
+            recommendation="",
         )
         try:
             table = pd.read_csv(path, sep="\t")
@@ -94,7 +95,7 @@ def review_group_iclabel(
 
     checks = pd.DataFrame(records, columns=[
         "participant_id", "n_components", "other_components", "other_fraction",
-        "weighted_other_fraction", "threshold", "flagged", "included", "decision", "reason",
+        "weighted_other_fraction", "threshold", "flagged", "included", "decision", "reason", "recommendation",
     ])
     if checks.empty:
         return checks, "not_needed"
@@ -111,8 +112,24 @@ def review_group_iclabel(
 
     print(f"Weighted Other exceeds {threshold:.0%}, or could not be assessed, for:")
     print(checks.loc[checks.flagged, ["participant_id", "reason"]].to_string(index=False))
-    print("Consider removing/regenerating these individual results using a higher automatic "
-          "artifact_rejection_level or semi_auto=True before group analysis.")
+    high_other = checks.weighted_other_fraction.gt(threshold)
+    if high_other.any():
+        level = ICAPrep().artifact_rejection_level
+        recommendation = "Rerunning preprocessing for these participants is recommended. "
+        if level < 2:
+            recommendation += (
+                "Please try a stricter automatic artifact-rejection level "
+                f"(current artifact_rejection_level={level})."
+            )
+        else:
+            recommendation += (
+                f"Given the current artifact_rejection_level={level}, "
+                "please consider rerunning in manual mode (ModeConfiguration.semi_auto=True)."
+            )
+        checks.loc[high_other, "recommendation"] = recommendation
+        print(f"WARNING: {recommendation}")
+        print("Participants recommended for reprocessing: "
+              + ", ".join(checks.loc[high_other, "participant_id"]))
     print("No result files will be deleted by this menu. Force inclusion only overrides this "
           "ICLabel check; normal input/configuration validation still applies.")
     while True:
