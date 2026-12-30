@@ -32,9 +32,11 @@ class PathConstants:
 
 @dataclass(frozen=True)
 class FilterParameters:
+    # Keep the original sampling rate when disabled.
+    resample_enabled: bool = False
     # --------- Band pass parameters --------------
     line_freq: float=50.0
-    lowpass_freq: float=80
+    lowpass_freq: float=100
     highpass_freq: float=0.1
     # --------- Power line noise detection parameters --------
     threshold_db: int=8
@@ -128,9 +130,10 @@ class ICAPrep:
 @dataclass(frozen=True)
 class ICAParameters:
     # ---------- ICA parameters ----------
+    exclude_channels: tuple[str, ...] = ("MASTl", "MASTr")
     ica_seed: int = 0
     component_number: int |None = None
-    max_iterations: int = 500
+    max_iterations: int = 1024
     # Initial fit + Infomax numerical restarts + requested manual refits.
     max_attempts: int = 50
 

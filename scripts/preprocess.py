@@ -399,7 +399,11 @@ def main(
     raw_restored = restore_fcz(raw)
     with timed_stage("Initial average reference"):
         raw_ref = ref_data(raw_restored, mast_exclude=True, ref_channel="average")
-    raw_resamp = resample_data(raw_ref, sfreq=(cfg_filter.lowpass_freq + 10) * 2)
+    if cfg_filter.resample_enabled:
+        raw_resamp = resample_data(raw_ref, sfreq=(cfg_filter.lowpass_freq + 10) * 2)
+    else:
+        raw_resamp = raw_ref
+        print(f"Resampling disabled; retaining original sampling rate {raw_ref.info['sfreq']:g} Hz.")
     raw_filtered = power_filter(raw_resamp, cfg_filter)
 
     previous_bads = set(raw_filtered.info["bads"])
@@ -431,7 +435,7 @@ def main(
         raise ValueError(f"{p_id}: record failed period QC; see {output}")
 
 
-    print("Continuous preprocessing complete: FCz, initial reference, resampling, filters, bad-channel QC, reference update when needed and retained-channel period QC; candidate detection follows.")
+    print("Continuous preprocessing complete: FCz, initial reference, optional resampling, filters, bad-channel QC, reference update when needed and retained-channel period QC; candidate detection follows.")
 
     return raw_detected
 

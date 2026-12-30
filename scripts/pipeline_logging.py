@@ -268,14 +268,19 @@ def _write_summary(
         ),
         "",
         "PREPROCESSING SETTINGS",
-        "Preprocessing order: FCz restoration -> initial average reference -> boundary-aware resampling -> bandpass/optional notch -> bad-channel QC -> reference update if new bad channels -> retained-channel period QC.",
+        "Preprocessing order: FCz restoration -> initial average reference -> optional boundary-aware resampling -> bandpass/optional notch -> bad-channel QC -> reference update if new bad channels -> retained-channel period QC.",
         f"QC thresholds: shared BAD period >= {cfg['period_qc']['bad_period_min_sec']:g} s; bad channel requires total abnormal coverage > {cfg['period_qc']['bad_channel_fraction']:.0%} and shared abnormal proportion < {cfg['period_qc']['shared_duration_threshold']:.0%}.",
-        f"Resampling target: {2 * (cfg['filters']['lowpass_freq'] + 10):g} Hz (= 2 * (lowpass + 10)); FFT on separate boundary segments.",
+        (
+            f"Resampling target: {2 * (cfg['filters']['lowpass_freq'] + 10):g} Hz (= 2 * (lowpass + 10)); FFT on separate boundary segments."
+            if cfg['filters']['resample_enabled'] else
+            "Resampling disabled: retain the original sampling rate."
+        ),
         f"Bandpass (Hz): {cfg['filters']['highpass_freq']} to {cfg['filters']['lowpass_freq']}",
         f"Line noise: {cfg['filters']['line_freq']} Hz; detected: {snapshots.get('Line-noise detection', 'not evaluated')}",
         "Reference before ICA: average EEG, excluding MASTl, MASTr, VOGbelow and marked bad channels.",
         "Final epoch reference: average EEG after ICA and optional interpolation, before optional baseline correction; excludes MASTl, MASTr, VOGbelow and remaining bad channels (applied only if the epoch stage reaches this step).",
-        f"ICA training highpass (Hz): {cfg['ica']['highpass_train'] if cfg['ica']['if_transfer'] else cfg['filters']['highpass_freq']}",
+        f"ICA training band (Hz): {max(cfg['ica']['highpass_train'], cfg['filters']['highpass_freq']) if cfg['ica']['if_transfer'] else cfg['filters']['highpass_freq']} to {cfg['filters']['lowpass_freq']}; analysis band remains {cfg['filters']['highpass_freq']} to {cfg['filters']['lowpass_freq']} (no extra epoch filter).",
+        f"ICA named channel exclusions: {', '.join(cfg['ica']['exclude_channels']) or 'none'}; marked bad channels and EOG are also excluded.",
         f"ICA settings: seed={cfg['ica']['ica_seed']}; requested components={cfg['ica']['component_number']}; maximum iterations={cfg['ica']['max_iterations']}",
         f"ICA attempts: {record['ica_attempts']}/{cfg['ica']['max_attempts']} (initial fit, numerical restarts and requested refits)",
         f"Automatic artifact rejection level: {cfg['artifact_detection']['artifact_rejection_level']}; {'ignored in semi-automatic mode' if cfg['mode']['semi_auto'] else 'applied'}",
@@ -314,6 +319,8 @@ def _write_summary(
         excluded = ica["excluded_components"]
         lines.extend([
             f"Method: {ica['method']}; fitted components: {ica['n_components']}",
+            f"Final fit iterations: {ica['n_iter']}/{cfg['ica']['max_iterations']}; iteration limit reached: {ica['n_iter'] >= cfg['ica']['max_iterations']} (review flag, not proof of convergence/failure).",
+            f"ICA training channels ({len(ica['channels'])}): {', '.join(ica['channels'])}",
             f"Components selected for subtraction: {len(excluded)}; indices: {excluded}"
         ])
     else:
@@ -391,6 +398,11 @@ def participant_log(func: Callable[P, R]) -> Callable[P, R | Literal["skipped"]]
         )
         configs = json.loads(json.dumps(configs))
 
+        run_reason = (
+            "Forced rerun requested; existing results will not be reused."
+            if ModeConfiguration().force_reprocess or values.get("force", False)
+            else "No saved state exists; processing from BIDS input."
+        )
         if (
             state_path.is_file()
             and not ModeConfiguration().force_reprocess
@@ -422,7 +434,8 @@ def participant_log(func: Callable[P, R]) -> Callable[P, R | Literal["skipped"]]
                 if int(conditions[["n_error", "n_correct"]].sum().sum()) != len(epochs):
                     raise ValueError("State epoch counts and ERN trial counts disagree.")
             except Exception as exc:
-                print(f"{pid}: incomplete or failed state ({exc}); restarting all analysis steps.")
+                run_reason = f"Existing outputs failed validation ({exc}); restarting all analysis steps."
+                print(f"{pid}: {run_reason}")
             else:
                 print(f"{pid}: successful state and complete outputs verified; skipping individual analysis.")
                 return "skipped"
@@ -463,7 +476,9 @@ def participant_log(func: Callable[P, R]) -> Callable[P, R | Literal["skipped"]]
 
             try:
                 print("START individual analysis")
-                print("No valid completed state; restarting all steps from BIDS input and overwriting previous step outputs.")
+                print(run_reason)
+                print("Run configuration: " + json.dumps(configs, sort_keys=True))
+                print("Selected step outputs are overwritten as processing reaches them; older downstream files may remain if this attempt fails.")
                 result = func(*args, **kwargs)
                 if input_signature(values["folder_data"], pid) != record["input_files"]:
                     raise RuntimeError("Source EEG/metadata changed during processing; rerun this participant.")

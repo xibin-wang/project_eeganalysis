@@ -99,7 +99,23 @@ def run_ica(
                     skip_by_annotation=("edge", "bad"),
                 )
 
-    picks = mne.pick_types(raw_ica.info, eeg=True, eog=False, exclude="bads")
+    else:
+        print("ICA training highpass skipped (if_transfer=False); using the analysis filter band.")
+    print(
+        f"ICA training input: {raw_ica.info['sfreq']:g} Hz sampling; "
+        f"{raw_ica.info['highpass']:g}-{raw_ica.info['lowpass']:g} Hz recorded filter band; "
+        "BAD intervals omitted during fit; boundary alone does not omit samples."
+    )
+
+    excluded = {name.strip().casefold() for name in cfg.exclude_channels}
+    picks = [
+        pick for pick in mne.pick_types(raw_ica.info, eeg=True, eog=False, exclude="bads")
+        if raw_ica.ch_names[pick].casefold() not in excluded
+    ]
+    if len(picks) < 2:
+        raise ValueError("ICA requires at least two eligible EEG channels after exclusions.")
+    print(f"ICA training channels ({len(picks)}): {', '.join(raw_ica.ch_names[p] for p in picks)}")
+    print(f"ICA named channel exclusions: {', '.join(cfg.exclude_channels) or 'none'}; marked bad channels and EOG are also excluded.")
 
     ica = ICA(
         n_components=cfg.component_number,
@@ -112,6 +128,9 @@ def run_ica(
     with ica_attempt_limit(cfg.max_attempts):
         start_ica_attempt("initial fit or requested refit")
         ica.fit(raw_ica, picks=picks, reject_by_annotation=True)
+        print(f"ICA final fit iterations: {ica.n_iter_}/{cfg.max_iterations}; fitted components: {ica.n_components_}.")
+        if ica.n_iter_ >= cfg.max_iterations:
+            print("ICA iteration limit reached: inspect the decomposition; this alone does not establish convergence or failure.")
 
     return raw_ica, ica
 
@@ -170,8 +189,13 @@ def ica_eval(
     if other_fraction > cfg.n_other_threshold:
         if_re_run = True
         print(
-            f" Components labeled as 'other' has passed {cfg.n_other_threshold:.0%}, "
-            f" please consider re-run ica with more strict artifact rejection."
+            f"WARNING: ICLabel Other count share exceeds {cfg.n_other_threshold:.0%}. "
+            "This is the unweighted share, not the group-entry weighted criterion."
+        )
+        print(
+            "Manual mode: review/refit will be offered."
+            if ModeConfiguration().semi_auto else
+            "Automatic mode: keeping this fit and continuing; no automatic refit is triggered by Other share."
         )
 
     results.to_csv(

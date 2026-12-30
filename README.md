@@ -28,7 +28,7 @@ The overall value pools trials across conditions separately for errors and corre
 
 | Project instruction | Implementation or remaining delivery |
 | --- | --- |
-| One file per participant with overall and four condition-specific error-minus-correct values | `<ID>_ern_summary.csv`, five rows. |
+| One file per participant with overall and four condition-specific error-minus-correct values | `<ID>_ern_summary.csv`: pooled row plus all source Response conditions (five rows when all four expected levels are present). |
 | Independent participant processing and avoidance of redundant processing | Separate outputs, completion validation, and automatic threaded batches. |
 | Continue when individual records fail | BIDS eligibility reporting and participant-level exception isolation in both modes. |
 | Suggested participant preprocessing summary | `<ID>_analysis_summary.txt`, log, timings, and detailed QC tables. |
@@ -126,12 +126,13 @@ Scientific parameters are primarily defined in `scripts/constants.py`. The value
 | `ModeConfiguration.max_workers` | `2`: concurrent participants in automatic all-participant mode; positive integer required. |
 | `ModeConfiguration.rebuild_bids` | `False`: reuse prepared data; `True`: explicitly rebuild preparation from source. |
 | `ModeConfiguration.force_reprocess` | `False`: validate/reuse completed individual results; `True`: rerun selected/all individuals. |
-| `FilterParameters` | 0.1-80 Hz FIR band-pass; 50 Hz screening at 8 dB, fraction 0.20, 4 s windows, 2 s steps. |
-| Continuous resampling | Target `2 * (lowpass_freq + 10)` Hz: 180 Hz with the current 80 Hz low-pass; FFT independently per boundary-separated segment, before band-pass filtering. |
+| `FilterParameters` | 0.1-100 Hz FIR band-pass; 50 Hz screening at 8 dB, fraction 0.20, 4 s windows, 2 s steps. |
+| `FilterParameters.resample_enabled` | `False` (default): preserve the original sampling rate throughout QC, ICA and epoching; `True`: enable boundary-aware resampling. |
+| Continuous resampling | When enabled, target `2 * (lowpass_freq + 10)` Hz: 220 Hz with the current 100 Hz low-pass; disabled by default, so the supplied data stay at 250 Hz; FFT independently per boundary-separated segment, before band-pass filtering. |
 | `PeriodQCConfig` zero detection | Tolerance 0 V, minimum period 2 s; tolerance is converted to uV for comparison. |
 | `PeriodQCConfig` PTP | 200 uV; 0.2 s windows, 0.1 s steps, minimum sustained support 3 s. |
 | `PeriodQCConfig` spatial criteria | 8 nearest neighbors; absolute correlation 0.8; simultaneous abnormality threshold 0.5. |
-| `PeriodQCConfig` duration criteria | Shared intervals lasting at least `bad_period_min_sec` (default 3 s) become BAD; channel assessment uses `bad_channel_fraction`; predominantly shared threshold 0.5. |
+| `PeriodQCConfig` duration criteria | Shared intervals lasting at least `bad_period_min_sec` (default 3 s) become BAD; channel abnormal coverage must exceed `bad_channel_fraction=0.10`, with shared proportion below 0.50 to mark the channel bad. |
 | `ICAPrep` candidate/severe thresholds | Candidate PTP 200 uV or power score 4; severe PTP 250 uV and power score 5 in the same channel/window; at least 1 severe channel. |
 | `ICAPrep` timing/bands | 1 s windows, 0.1 s steps, persistence 0.20 s; bands 30-45 and 55-75 Hz. |
 | `ICAPrep` repetition | Similarity 0.80; 3 matches including self; duration ratio at most 1.5; up to 8 comparison channels. |
@@ -139,7 +140,8 @@ Scientific parameters are primarily defined in `scripts/constants.py`. The value
 | `ICAPrep` response protection | -0.5 to +0.5 s; enabled. Automatic rejection of unique non-severe candidates disabled. |
 | `ICAPrep.artifact_rejection_level` | `2`: reject nonrepetitive severe candidates and all period REVIEWs; repetitive candidates remain REVIEW. Levels 0-3 are detailed below. |
 | `ICAParameters` epoch options | `epoch_window=(-0.5, 0.5)` s; `bad_channel_interpolation=True`; `baseline_correction=None` (disabled), or an interval in seconds. |
-| `ICAParameters` fitting | `ica_seed=0`; `component_number=None`; `max_iterations=500`; `max_attempts=50`; extended Infomax; 1 Hz training high-pass. |
+| `ICAParameters` fitting | `ica_seed=0`; `component_number=None`; `max_iterations=1024`; `max_attempts=50`; extended Infomax; 1 Hz training high-pass. |
+| `ICAParameters.exclude_channels` | `("MASTl", "MASTr")`: excluded from ICA fitting, case-insensitive; channels remain stored in continuous data and epochs. |
 | `ICAParameters` classification | ICLabel threshold 0.80; rerun suggestion above 50% `other`. |
 | `GroupParameters` | ROI `("FCz",)`, ERN window `(0, 0.1)` s, alpha 0.05; weighted ICLabel Other review threshold 0.60. |
 
@@ -197,7 +199,7 @@ Processing order:
 Read BIDS and preserve boundary event labels
 -> restore FCz
 -> initial average reference excluding already known bad channels and named mastoid/EOG channels
--> resample boundary-separated continuous segments (currently 250 -> 180 Hz)
+-> optional resampling of boundary-separated continuous segments (disabled by default; 250 Hz retained; if enabled, current target 220 Hz)
 -> band-pass -> line-noise screening -> conditional notch
 -> bad-channel QC on the filtered data; exclude marked channels from later calculations
 -> recalculate average reference if new bad channels were marked
@@ -254,9 +256,9 @@ FCz is restored as a zero-valued original reference channel before re-reference,
 
 Initial average reference is applied immediately after FCz restoration, using valid EEG channels excluding `MASTl`, `MASTr`, `VOGbelow` and any bad channels already known from input. After filtering, automatic bad-channel QC may mark additional channels; if so, reference is recalculated without those channels before period QC. An empty reference set raises an error.
 
-`resample_data()` then resamples each boundary-separated continuous segment independently with MNE's native FFT method and concatenates the results. The target is `2 * (FilterParameters.lowpass_freq + 10)` Hz, currently 180 Hz. It retains all source samples as inputs rather than excluding boundary durations. Original annotation labels, scopes and extras are preserved; their times and interval endpoints are adjusted for cumulative segment-length rounding. Synthetic BAD/EDGE joins from concatenation are replaced by the original annotations. The input Raw is unchanged. Segment count, old/new sampling rates and total duration-rounding shift are logged. A direct call may select `method="polyphase"`; segments whose rounded sample count is unchanged fall back to FFT with a message. The main workflow uses FFT. Detection bands must still lie below the new Nyquist frequency when changing the low-pass/resampling target.
+When `FilterParameters.resample_enabled=True` (currently `False` by default), `resample_data()` then resamples each boundary-separated continuous segment independently with MNE's native FFT method and concatenates the results. The target is `2 * (FilterParameters.lowpass_freq + 10)` Hz, currently 220 Hz if enabled. With the default disabled setting, the supplied data remain at 250 Hz. It retains all source samples as inputs rather than excluding boundary durations. Original annotation labels, scopes and extras are preserved; their times and interval endpoints are adjusted for cumulative segment-length rounding. Synthetic BAD/EDGE joins from concatenation are replaced by the original annotations. The input Raw is unchanged. Segment count, old/new sampling rates and total duration-rounding shift are logged. A direct call may select `method="polyphase"`; segments whose rounded sample count is unchanged fall back to FFT with a message. The main workflow uses FFT. Set `FilterParameters.resample_enabled=False` to skip this step and retain the original sampling rate; the skip is logged and included in the text summary. Bandpass and detection bands must still lie below the actual Nyquist frequency, whether resampling is enabled or disabled. Changing this switch invalidates reuse through the existing configuration comparison.
 
-A zero-phase FIR band-pass applies 0.1-80 Hz after resampling, with `0 < highpass < lowpass < new Nyquist` required. It respects the explicit skip annotations.
+A zero-phase FIR band-pass applies 0.1-100 Hz after optional resampling, with `0 < highpass < lowpass < new Nyquist` required. It respects the explicit skip annotations.
 
 When 50 Hz lies between passband limits, screening uses eligible 4 s windows with a 2 s step. Welch PSD segments are at most 2 s. Peak PSD within 49.5-50.5 Hz is compared with median background PSD in 45-48 and 52-55 Hz:
 
@@ -336,14 +338,14 @@ During manual review:
 
 - BAD/REVIEW annotations whose channel scope contains only channels now marked bad are removed from the working annotations. Those channels are already excluded as a whole; their local interval labels no longer need to block processing or request further review. This does not remove global annotations or annotations that also affect retained channels. Earlier detections remain available in the QC reports.
 - If a channel-specific BAD interval remains on a channel that is still retained, the browser reopens. The user must explicitly decide whether to exclude the whole channel, exclude that time interval across all channels with a global BAD annotation, or keep it. This manual-review rule does not itself turn a local channel problem into global interval rejection; automatic level 2/3 performs the separate period promotion described above.
-- A channel marked bad before the initial reference calculation cannot simply be changed back to good during this review; doing so requires restarting preprocessing with a revised channel decision.
-- If the user marks additional channels bad during the initial review, the reference is recalculated from the remaining good channels before ICA is fitted. The same check and re-referencing step apply when manual review is repeated before an ICA rerun.
+- A channel already marked bad at entry to manual review (including automatic bad-channel QC) cannot simply be changed back to good during this review; doing so requires restarting preprocessing with a revised channel decision.
+- If the user marks additional channels bad during the first artifact review, the reference is recalculated from the remaining good channels before ICA is fitted. The same check and re-referencing step apply when manual review is repeated before an ICA rerun.
 
 `artifact_results_reviewed.tsv` is generated in both modes. In automatic mode `manual_review_performed=False`; its filename alone does not imply human approval.
 
 ## 8. ICA, epochs and individual ERN
 
-ICA uses extended Infomax on non-bad EEG channels. `ICAParameters.component_number`, `ica_seed` and `max_iterations` are passed to MNE as `n_components`, `random_state` and `max_iter`, respectively; defaults are `None`, `0` and `500`. It defaults to a separate 1 Hz high-pass training copy of the resampled analysis data; final epochs are constructed from the 0.1-80 Hz, currently 180 Hz analysis data rather than from that 1 Hz copy. Training filters respect skip annotations.
+ICA uses extended Infomax on non-bad EEG channels, excluding `ICAParameters.exclude_channels` (default `MASTl`, `MASTr`; names ignore case and surrounding whitespace). EOG channels are also excluded. The excluded mastoids remain in continuous data and saved epochs, but are not corrected by ICA component subtraction. ICLabel extracts features from the same fitted ICA channels. The actual training-channel list is recorded in the log and text summary; the exclusion configuration is saved and checked before result reuse. `ICAParameters.component_number`, `ica_seed` and `max_iterations` are passed to MNE as `n_components`, `random_state` and `max_iter`, respectively; defaults are `None`, `0` and `1024`. It defaults to a separate 1 Hz high-pass training copy, so the current ICA training band is approximately 1-100 Hz. Final epochs are constructed from the 0.1-100 Hz analysis data, currently 250 Hz because resampling is disabled, rather than from the 1 Hz training copy. ICA training high-pass filtering also splits at boundary onsets. Disabling `if_transfer` skips this additional high-pass and uses the analysis band for training. Neither epoch construction nor ICA application adds a final low-pass.
 
 `ICAParameters.max_attempts=50` bounds the cumulative number of initial fits, native Infomax numerical restarts and requested manual refits for one participant. For example, 50 permits the initial fit plus 49 restarts/refits. Infomax resets its own iteration counter during a numerical restart, so `max_iterations` alone does not impose this limit. A context-local observer of native Infomax restart notices counts those attempts independently for parallel participants. When the next attempt would exceed the limit, ICA raises `ICA failed: maximum fitting attempts exceeded`, the participant stops with failed status, and the automatic batch continues with other participants. Attempt counts and the failure reason appear in the individual log/state/text summary. This is an attempt limit, not a wall-clock timeout.
 
@@ -388,7 +390,7 @@ Missing/invalid outputs, failed/running state or changed scientific settings tri
 
 Input comparison tracks participant EEG-directory TSV/JSON files and dataset-level channel, electrode, coordinate, inherited EEG and event metadata. Small metadata files are compared by SHA-256 content; changing content is detected even if size and modification time are preserved. Touching an unchanged metadata file does not require reprocessing. SET/FDT files use size and nanosecond modification time without reading their full contents; an EEG replacement preserving both is outside this lightweight check and can be handled with force reprocessing. Added/deleted tracked files also invalidate reuse, and messages identify changed files. Group and individual reuse use the same check before opening saved epochs.
 
-`participants.tsv` PSWQ/Sex values are read afresh for group statistics and do not invalidate EEG preprocessing. Comparisons refer to the pinned active dataset, not a source directory that is no longer being read. The signature format has changed; results carrying older stat-only records need one new preprocessing run. Inputs are checked again before marking a new individual run completed; edits during processing leave a failed state requiring a rerun.
+`participants.tsv` PSWQ/Sex values are read afresh for group statistics and do not invalidate EEG preprocessing. Comparisons refer to the pinned active dataset, not a source directory that is no longer being read. Inputs are checked again before marking a new individual run completed; edits during processing leave a failed state requiring a rerun.
 
 The participant state JSON is written with `status="running"` before analysis and changed to `completed` only after the required outputs and text report have been written. Exceptions handled by the script record the failed stage and error. If the process is forcibly terminated, the computer loses power, or another interruption prevents the cleanup code from executing, the last saved status may remain `running` even though no processing is active. Such a record is treated as incomplete on the next launch, and the participant is processed again when selected. JSON writes use a temporary file and replacement. Full traceback and stage timing remain in their own files when the reporting code has had an opportunity to write them.
 
@@ -406,6 +408,8 @@ Batch failures do not cancel other participants in either mode. Current-session 
 Elapsed durations use `time.perf_counter()`; wall-clock labels use `time` in UTC. Context-isolated logs support threaded participants. Each run overwrites its previous log/timings/summary/state rather than maintaining versioned history. Reports use snapshots from the current attempt; an epoch-count table is included only after the epoch/ERN stage succeeds.
 
 Stage rows in `*_step_timings.tsv` are recorded in **start order**. Parent stages therefore precede their nested stages, even though a parent ends later. The log shows START/END boundaries, while the TSV preserves the same start sequence. `Initial average reference`, `Average reference after automatic bad-channel QC`, `Average reference after manual bad-channel changes` and `Final average reference` distinguish the reference contexts. Band-pass filtering, line-noise detection and an actual notch operation have separate stage labels. Epoch correction similarly distinguishes ICA application, successful interpolation, final reference, enabled baseline correction and saving; skipped interpolation/baseline/notch operations are stated explicitly. The ICA-fitting parent includes construction/high-pass filtering of its training copy and the numerical fit/restarts. Nested timings overlap and should not be added together as independent work.
+
+Each new individual log states whether processing was forced, no state exists, or existing results failed validation, and records the run configuration. ICA fitting logs the actual training band, sampling rate, channels and final iteration count. Reaching `max_iterations` is flagged for review, not treated as proof of non-convergence or an automatic failure. The text summary reports the same iteration count and limit. The attempt counter is distinct from this final-iteration count.
 
 Project `print()` calls are timestamped. MNE's own logging and warnings keep their library formatting and are not globally redirected into participant logs.
 
@@ -506,7 +510,7 @@ An attempt with no usable inputs still refreshes the state and diagnostic output
 | `<reports>/<ID>/` | `artifact_results_automatic.tsv`, `artifact_summary_automatic.json`: candidate classifications/totals; JSON also records effective level and promoted period-label counts. |
 | `<reports>/<ID>/` | `artifact_results_reviewed.tsv`, `artifact_summary_reviewed.json`: initial review/pass-through decisions, mode and pending counts. |
 | `<reports>/<ID>/` | `<ID>_iclabel.tsv`: labels, probabilities and exclusion flags. |
-| `<reports>/<ID>/` | `<ID>_ern_summary.csv`: five-row ERN/CRN/Delta ERN output. |
+| `<reports>/<ID>/` | `<ID>_ern_summary.csv`: pooled plus source-condition ERN/CRN/Delta ERN rows. |
 | `<reports>/<ID>/` | `<ID>_analysis.log`, `<ID>_step_timings.tsv`, `<ID>_analysis_summary.txt`, `<ID>_analysis_state.json`: run records. |
 | `<active>/<ID>/eeg/` | `<ID>_task_Flanker_eeg_before_ica.fif`: continuous preprocessed EEG before component removal. |
 | `<active>/<ID>/eeg/` | `<ID>_ica.fif`: final solution and exclusions. |
@@ -559,7 +563,7 @@ Outputs are overwritten for the current attempt, not versioned by run. Downstrea
 | Symptom | Check or action |
 | --- | --- |
 | Participant absent from menu | Check `results/inspect/bids_correction_summary.tsv`; only eligible IDs are offered. |
-| Unknown/negative SET duration | Resolve the source issue or document exclusion; the code does not fabricate zero durations. |
+| Unknown/negative non-boundary SET duration | Resolve the source issue or document exclusion. Boundary durations are deliberately standardized to zero; ordinary event durations are not fabricated. |
 | No usable detection windows | Inspect BAD/EDGE coverage, record length and window settings. |
 | Unusable period QC | Inspect `bad_period_results.tsv`; processing stops before ICA. |
 | Browser repeatedly opens | Resolve REVIEW and unsupported channel-scoped BAD labels, or mark affected channels bad. |
